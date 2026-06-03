@@ -258,6 +258,18 @@ $OUT_DIR/<exp_name>/hf_base/<eval_dir_name>/
 
 Default `$OUT_DIR` is `$PWD/eval_suit_results`. Override with `--out-dir`.
 
+
+## Star History
+
+<a href="https://star-history.com/#NVlabs/Nemotron-Labs-Diffusion&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=NVlabs/Nemotron-Labs-Diffusion&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=NVlabs/Nemotron-Labs-Diffusion&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=NVlabs/Nemotron-Labs-Diffusion&type=Date" />
+  </picture>
+</a>
+
+
 ## Citation
 
 ```bibtex
