@@ -112,7 +112,7 @@ class Task:
 TASKS = {
     "gsm8k": Task(
         name="gsm8k",
-        hf_dataset="gsm8k",
+        hf_dataset="openai/gsm8k",
         hf_split="test",
         question_field="question",
         gold_extractor=lambda row: row["answer"].split("####")[-1].strip().replace(",", ""),
@@ -173,7 +173,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
     from datasets import load_dataset
 
     print(f"\n── {task.name} ── loading {task.hf_dataset} [{task.hf_split}]", flush=True)
-    if task.hf_dataset == "gsm8k":
+    if task.hf_dataset == "openai/gsm8k":
         ds = load_dataset(task.hf_dataset, "main", split=task.hf_split)
     else:
         ds = load_dataset(task.hf_dataset, split=task.hf_split)
