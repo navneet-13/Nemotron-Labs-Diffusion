@@ -109,6 +109,9 @@ def sparse_generate(
             mask_block_idx0 = x_accum[:, block_slice] == mask_id
             num_transfer_tokens = _get_num_transfer_tokens(mask_block_idx0, steps_per_block)
 
+            # Task 6: when the previous step's drift gating flagged a dense refresh,
+            # the next denoise step is forced to be a FILTER (rebuild the sparse cache).
+            force_next_filter = False
             for i in range(steps_per_block):
                 mask_block_idx = x_accum[:, block_slice] == mask_id
                 if mask_block_idx.sum() == 0:
@@ -118,9 +121,14 @@ def sparse_generate(
                 if not cfg.enabled:
                     ctx.cache_state = 0
                 else:
-                    ctx.cache_state = 1 if _is_filter_step(cfg, i) else 2
+                    is_filter = _is_filter_step(cfg, i) or force_next_filter
+                    ctx.cache_state = 1 if is_filter else 2
+                force_next_filter = False
                 ctx.step = i
 
+                # An NFE counts every model forward that consumes a denoise/refresh
+                # budget: each inner denoise step (here) plus the one post-block causal
+                # refresh below. The initial causal prefill is excluded.
                 nfe += 1
                 logits_block = model(
                     x_accum[:, block_slice],
@@ -135,6 +143,13 @@ def sparse_generate(
                 cur = x_accum[:, block_slice].clone()
                 cur[transfer_idx] = x0[transfer_idx]
                 x_accum[:, block_slice] = cur
+
+                # Task 6: drift-triggered dense refresh. The SPARSE attention branch
+                # sets ctx.force_dense when this step's drift fell below tau; honour it
+                # by making the next step a FILTER, then clear the flag.
+                if cfg.dynamic and ctx.force_dense:
+                    force_next_filter = True
+                    ctx.force_dense = False
 
                 if eos_token_id is not None:
                     block_tokens = x_accum[:, block_slice]

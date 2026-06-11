@@ -21,6 +21,7 @@ import sys
 
 import torch
 
+from sparse_port import adaptive
 from sparse_port.selection import sparse_topk_filtering
 
 
@@ -111,14 +112,26 @@ def sparse_attention_forward(
             **kwargs,
         )
         old_k, old_v = _read_prefix(past_key_values, self.layer_idx)
+
+        # Project once when we either need to prune a prefix or must capture the
+        # dynamic drift reference (which needs value_states for v_verify).
+        q_scaled = value_states = None
+        if old_k is not None or cfg.dynamic:
+            q_scaled, _, value_states = _project_qkv(
+                self, hidden_states, position_embeddings, cache_position
+            )
+
         if old_k is None:
             # No committed prefix yet -> nothing to prune; SPARSE will be a no-op cat.
             ctx.sparse_cache.set(self.layer_idx, None, None)
         else:
-            q_scaled, _, _ = _project_qkv(
-                self, hidden_states, position_embeddings, cache_position
-            )
-            keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
+            if cfg.adaptive:
+                # Use the keep_ratio the previous SPARSE step's drift gating chose
+                # (stashed per-layer); fall back to base_ratio on the first filter.
+                kr_stash = ctx.last_keep_ratio[self.layer_idx]
+                keep_ratio = kr_stash if kr_stash is not None else cfg.base_ratio
+            else:
+                keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
             # Score the current block's query against the PREFIX keys and keep
             # keep_ratio of the prefix columns (the growing, re-attended context).
             sparse_k, sparse_v, _ = sparse_topk_filtering(
@@ -127,12 +140,17 @@ def sparse_attention_forward(
             )
             ctx.sparse_cache.set(self.layer_idx, sparse_k, sparse_v)
 
-        # --- TASK 6 DRIFT HOOK (intentionally not implemented in Task 4) -------
-        # When cfg.dynamic, capture this layer's drift reference here, e.g.
-        #   h_verify -> hidden_states[:, -1, :]
-        #   v_verify -> value_states[:, :, -1, :].reshape(B, -1)
-        # and stash into ctx.dynamic_ref[self.layer_idx]. No adaptive drift logic
-        # exists yet; Task 6 fills this in (and the SPARSE branch consumes it).
+        # --- TASK 6 DRIFT REFERENCE CAPTURE -----------------------------------
+        # Stash this layer's drift reference; the next SPARSE step compares the
+        # current metric against it (see SPARSE branch below). reset_block() clears
+        # these per block.
+        if cfg.dynamic:
+            B = hidden_states.shape[0]
+            if cfg.dynamic_scheme == "v_verify":
+                ref = value_states[:, :, -1, :].reshape(B, -1)
+            else:  # h_verify
+                ref = hidden_states[:, -1, :]
+            ctx.dynamic_ref[self.layer_idx] = ref.detach()
         return out
 
     # --- SPARSE (state 2): attend current block to cat(sparse_prefix, current) -
@@ -141,6 +159,22 @@ def sparse_attention_forward(
     q_scaled, key_states, value_states = _project_qkv(
         self, hidden_states, position_embeddings, cache_position
     )
+
+    # --- TASK 6 DRIFT GATING ----------------------------------------------------
+    # Compare this step's metric against the FILTER-time reference. Low similarity
+    # (< tau) flags a dense refresh; the resulting keep_ratio is stashed for the
+    # NEXT filter step. Uses the current block's value_states (pre-cat).
+    if cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
+        B = hidden_states.shape[0]
+        if cfg.dynamic_scheme == "v_verify":
+            current = value_states[:, :, -1, :].reshape(B, -1)
+        else:  # h_verify
+            current = hidden_states[:, -1, :]
+        reduce = getattr(cfg, "dynamic_eval", "mean")
+        sim = adaptive.cosine_drift(ctx.dynamic_ref[self.layer_idx], current, reduce=reduce)
+        kr, force = adaptive.adaptive_keep_ratio(sim, cfg.tau, cfg.base_ratio)
+        ctx.force_dense = ctx.force_dense or force
+        ctx.last_keep_ratio[self.layer_idx] = kr
 
     sk, sv = ctx.sparse_cache.get(self.layer_idx)
     if sk is not None:

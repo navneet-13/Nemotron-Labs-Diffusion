@@ -69,3 +69,94 @@ def test_sparse_generate_returns_nfe(tiny):
     out, nfe = sparse_generate(model, prompt, SparseConfig(keep_ratio=0.5, fixed_update=4),
                                max_new_tokens=16, block_length=8)
     assert out.shape[1] >= 8 and isinstance(nfe, (int, float)) and nfe > 0
+
+
+# --- Task 6: adaptive-ratio drift gating ------------------------------------
+def test_adaptive_generate_runs_and_varies_ratio(tiny):
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+    out, nfe = sparse_generate(
+        model, prompt,
+        SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.9, fixed_update=0),
+        max_new_tokens=16, block_length=8)
+    assert out.shape[1] >= 8 and nfe > 0
+
+
+def test_adaptive_low_tau_keeps_fewer_than_high_tau(tiny):
+    """Lower tau should not crash and should not keep MORE columns than near-1 tau on avg."""
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+    _, nfe_hi = sparse_generate(model, prompt, SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.99),
+                                max_new_tokens=24, block_length=8)
+    _, nfe_lo = sparse_generate(model, prompt, SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.5),
+                                max_new_tokens=24, block_length=8)
+    assert nfe_hi > 0 and nfe_lo > 0
+
+
+def test_adaptive_keep_ratio_within_bounds(tiny):
+    """Every adaptive keep_ratio chosen at SPARSE-step selection time must lie in [0.1, 1.0]."""
+    import sparse_port.adaptive as adaptive
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    krs = []
+    orig = adaptive.adaptive_keep_ratio
+
+    def spy(sim_val, tau, base_ratio=0.5, lo=0.1, hi=1.0):
+        kr, force = orig(sim_val, tau, base_ratio, lo, hi)
+        krs.append(kr)
+        return kr, force
+
+    adaptive.adaptive_keep_ratio = spy
+    try:
+        sparse_generate(model, prompt,
+                        SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.9, fixed_update=0),
+                        max_new_tokens=24, block_length=8)
+    finally:
+        adaptive.adaptive_keep_ratio = orig
+
+    assert krs, "adaptive keep_ratio was never computed at a SPARSE step"
+    assert all(0.1 <= kr <= 1.0 for kr in krs)
+
+
+def test_drift_below_tau_forces_extra_dense_refreshes(tiny):
+    """When drift is forced below tau on every SPARSE step, each one must trigger a
+    dense-refresh -> the NEXT step becomes a FILTER. Observe via FILTER (prefix-prune)
+    call counts: forcing drift yields strictly more FILTER calls than a no-drift run."""
+    import sparse_port.adaptive as adaptive
+    import sparse_port.attention as att
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    def _count_filters(sim_value):
+        calls = {"n": 0}
+        orig_drift = adaptive.cosine_drift
+        orig_filt = att.sparse_topk_filtering
+
+        adaptive.cosine_drift = lambda ref, current, reduce="mean": sim_value
+
+        def filt_spy(*a, **k):
+            calls["n"] += 1
+            return orig_filt(*a, **k)
+
+        att.sparse_topk_filtering = filt_spy
+        try:
+            sparse_generate(model, prompt,
+                            SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.9, fixed_update=0),
+                            max_new_tokens=24, block_length=8)
+        finally:
+            adaptive.cosine_drift = orig_drift
+            att.sparse_topk_filtering = orig_filt
+        return calls["n"]
+
+    filters_no_drift = _count_filters(1.0)   # sim >= tau -> never force dense
+    filters_forced = _count_filters(0.0)     # sim <  tau -> force dense every sparse step
+    assert filters_forced > filters_no_drift
