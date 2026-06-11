@@ -143,6 +143,26 @@ def _round_to_block(n: int, block: int) -> int:
     return max(block, (n // block) * block)
 
 
+def left_pad(seqs, pad_id: int):
+    """LEFT-pad a list of 1D token-id tensors to a common length.
+
+    Real tokens are RIGHT-aligned so every sequence's generation position lands at
+    the same right edge (block-diffusion appends on the right uniformly). Returns
+    (ids [B, L], attn_mask [B, L]) with attn_mask 1=real, 0=pad. Pure/CPU-testable.
+    """
+    import torch
+    lengths = [int(s.numel()) for s in seqs]
+    L = max(lengths)
+    B = len(seqs)
+    ids = torch.full((B, L), int(pad_id), dtype=torch.long)
+    mask = torch.zeros((B, L), dtype=torch.long)
+    for i, s in enumerate(seqs):
+        n = lengths[i]
+        ids[i, L - n:] = s.to(torch.long).view(-1)
+        mask[i, L - n:] = 1
+    return ids, mask
+
+
 def generate(model, tokenizer, prompt_ids, mode: str, max_new_tokens: int,
              block_length: int, threshold: Optional[float],
              max_thinking_tokens: int) -> tuple:
@@ -185,6 +205,79 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
     total_new_tokens = 0
     total_nfe = 0
     t0 = time.time()
+
+    # ── Phase 2 batched path: --sparse --sparse-batch --batch-size N ──────────
+    # Process N problems per forward via LEFT-padded, per-sequence column selection.
+    if args.sparse and args.sparse_batch and args.batch_size > 1:
+        import torch
+        from sparse_port.config import SparseConfig
+        from sparse_port.generate import sparse_generate
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = tokenizer.eos_token_id
+        n_tok = _round_to_block(args.max_new_tokens, args.block_length)
+        rows = list(ds)
+        for start in range(0, len(rows), args.batch_size):
+            chunk = rows[start:start + args.batch_size]
+            golds = [task.gold_extractor(r) for r in chunk]
+            seqs = []
+            for r in chunk:
+                messages = [{"role": "user", "content": task.instruction + r[task.question_field]}]
+                prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                seqs.append(tokenizer(prompt, return_tensors="pt").input_ids[0])
+            batch_ids, attn_mask = left_pad(seqs, pad_id)
+            batch_ids = batch_ids.to(model.device)
+            attn_mask = attn_mask.to(model.device)
+            sp_cfg = SparseConfig(
+                enabled=True, keep_ratio=args.keep_ratio, per_head=args.per_head,
+                pool_kernel_size=args.pool_kernel_size, fixed_update=args.fixed_update,
+                dynamic=args.dynamic, tau=args.tau, base_ratio=0.5, batched=True,
+            )
+            out_ids, nfe = sparse_generate(
+                model, batch_ids, sp_cfg, max_new_tokens=n_tok,
+                block_length=args.block_length, threshold=args.threshold,
+                eos_token_id=tokenizer.eos_token_id,
+                max_thinking_tokens=args.max_thinking_tokens,
+                attention_mask=attn_mask,
+            )
+            gen = out_ids[:, batch_ids.shape[1]:]
+            eos_id = tokenizer.eos_token_id
+            for j in range(len(chunk)):
+                g = gen[j]
+                # The batch runs until ALL rows hit EOS, so a row that finished early
+                # keeps generating past its own EOS. Those trailing tokens would let
+                # the last-number/last-boxed scorer read garbage, so truncate each row
+                # at its FIRST EOS (matching the batch=1 trimmed output) before scoring.
+                if eos_id is not None:
+                    hit = (g == eos_id).nonzero(as_tuple=False)
+                    if hit.numel():
+                        g = g[: int(hit[0, 0])]
+                new_text = tokenizer.decode(g, skip_special_tokens=True)
+                ok = task.scorer(new_text, str(golds[j]))
+                correct += int(ok)
+                total += 1
+                total_new_tokens += int(g.numel())
+            # One forward serves the whole batch: count NFE once per batch so avg_nfe
+            # (per-problem) and TPF reflect the batched throughput.
+            total_nfe += int(nfe) if isinstance(nfe, (int, float)) else 0
+            if total % args.print_every < args.batch_size:
+                acc = 100.0 * correct / total
+                elapsed = time.time() - t0
+                print(f"  [{total:5d}/{len(rows)}]  acc={acc:5.2f}%  "
+                      f"avg_tok={total_new_tokens/total:6.1f}  "
+                      f"per-problem={elapsed/total:5.2f}s  ({elapsed:.0f}s)", flush=True)
+        acc = 100.0 * correct / max(total, 1)
+        avg_tok = total_new_tokens / max(total, 1)
+        avg_nfe = total_nfe / max(total, 1)
+        tpf = total_new_tokens / max(total_nfe, 1)
+        elapsed = time.time() - t0
+        print(f"  ✓ {task.name:<12} acc={acc:5.2f}%  avg_tok={avg_tok:6.1f}  "
+              f"avg_nfe={avg_nfe:6.1f}  TPF={tpf:5.2f}  per-problem={elapsed/max(total,1):.2f}s  "
+              f"({total} problems, batch={args.batch_size})", flush=True)
+        return dict(task=task.name, num_entries=total, accuracy=acc,
+                    avg_tokens=avg_tok, avg_nfe=avg_nfe, tpf=tpf,
+                    elapsed_seconds=elapsed)
+
     for i, row in enumerate(ds):
         question = row[task.question_field]
         gold = task.gold_extractor(row)
@@ -314,6 +407,10 @@ def main() -> None:
                    help="Enable adaptive-ratio drift gating. Sparse only.")
     p.add_argument("--sparse-batch", action="store_true",
                    help="Phase 2: per-sequence batched selection (batch>1). Sparse only.")
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="Problems per forward for the batched sparse path "
+                        "(needs --sparse --sparse-batch; >1 enables LEFT-padded batching). "
+                        "Sparse only.")
     p.add_argument("--per-head", action="store_true", default=True,
                    help="Per-KV-head importance (default on). Sparse only.")
     p.add_argument("--no-per-head", dest="per_head", action="store_false",

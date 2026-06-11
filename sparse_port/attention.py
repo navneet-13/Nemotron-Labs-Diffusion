@@ -82,6 +82,37 @@ def _project_qkv(self, hidden_states, position_embeddings, cache_position):
     return query_states, key_states, value_states
 
 
+def _additive_bias(real_mask, dtype):
+    """Turn a bool real-mask (True=attend, False=pad) into an additive attention bias
+    (0 where real, finfo.min where pad), matching HF's masking convention so softmax
+    zeroes the pad columns. `real_mask` shape [..., K] -> bias same shape."""
+    bias = torch.zeros(real_mask.shape, dtype=dtype, device=real_mask.device)
+    return bias.masked_fill(~real_mask, torch.finfo(dtype).min)
+
+
+def _attend(self, ns, q_scaled, key_states, value_states, attn_mask, input_shape, **kwargs):
+    """Shared bidirectional (diffusion) attention tail: GQA repeat + attention
+    interface + o_proj. `attn_mask` is an additive bias broadcastable to
+    [B, Hq, Q, K] or None. Mirrors the official forward's interface call."""
+    attention_interface = ns.eager_attention_forward
+    if self.config._attn_implementation != "eager":
+        attention_interface = ns.ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+    attn_output, attn_weights = attention_interface(
+        self,
+        q_scaled,
+        key_states,
+        value_states,
+        attn_mask,
+        dropout=0.0,
+        scaling=self.scaling,
+        is_causal=False,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, attn_weights
+
+
 def sparse_attention_forward(
     self,
     hidden_states,
@@ -108,26 +139,49 @@ def sparse_attention_forward(
 
     cfg = ctx.cfg
     n_kv_heads = self.config.num_key_value_heads
+    ns = _model_ns(self)
+    # Padded batched mode (Task 11): committed-prefix pad mask is present. The
+    # bidirectional denoise step (mask=None) would otherwise attend pad KV columns,
+    # corrupting every real token, so we attend through our own path with an additive
+    # pad bias instead of delegating to `_orig_forward`. None => exact original path.
+    pad_mask = ctx.key_pad_mask  # bool [B, committed_len] or None
 
     # --- FILTER (state 1): dense output + rebuild sparse prefix cache ----------
     if ctx.cache_state == 1:
-        out = self._orig_forward(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            cache_position=cache_position,
-            use_cache=use_cache,
-            **kwargs,
-        )
         old_k, old_v = _read_prefix(past_key_values, self.layer_idx)
 
-        # Project once when we either need to prune a prefix or must capture the
-        # dynamic drift reference (which needs value_states for v_verify).
-        q_scaled = value_states = None
-        if old_k is not None or cfg.dynamic:
-            q_scaled, _, value_states = _project_qkv(
+        # Project once when we either need to prune a prefix, must capture the
+        # dynamic drift reference (needs value_states for v_verify), OR need the
+        # block's K/V to attend a pad-masked dense prefix ourselves.
+        q_scaled = key_states = value_states = None
+        need_proj = old_k is not None or cfg.dynamic or (pad_mask is not None and old_k is not None)
+        if need_proj:
+            q_scaled, key_states, value_states = _project_qkv(
                 self, hidden_states, position_embeddings, cache_position
+            )
+
+        # Dense OUTPUT. When a prefix with potential pad columns exists in padded
+        # mode we cannot use `_orig_forward` (it ignores the pad mask in diffusion
+        # mode); attend the FULL prefix + current block with an additive pad bias.
+        if pad_mask is not None and old_k is not None:
+            input_shape = hidden_states.shape[:-1]
+            B, Hkv = old_k.shape[0], old_k.shape[1]
+            blk = key_states.shape[2]
+            full_k = torch.cat([old_k, key_states], dim=2)
+            full_v = torch.cat([old_v, value_states], dim=2)
+            block_real = torch.ones(B, blk, dtype=torch.bool, device=pad_mask.device)
+            real = torch.cat([pad_mask, block_real], dim=1)          # [B, K]
+            bias = _additive_bias(real, q_scaled.dtype)[:, None, None, :]  # [B,1,1,K]
+            out = _attend(self, ns, q_scaled, full_k, full_v, bias, input_shape, **kwargs)
+        else:
+            out = self._orig_forward(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                use_cache=use_cache,
+                **kwargs,
             )
 
         if old_k is None:
@@ -146,11 +200,18 @@ def sparse_attention_forward(
             # cfg.batched (Phase 2) selects per-sequence columns (no batch consensus);
             # the gathered prefix stays rectangular [B, Hkv, keep_num, D] either way.
             select_fn = sparse_topk_filtering_batched if cfg.batched else sparse_topk_filtering
-            sparse_k, sparse_v, _ = select_fn(
+            sparse_k, sparse_v, keep_idx = select_fn(
                 q_scaled, old_k, old_v, keep_ratio, n_kv_heads,
                 per_head=cfg.per_head, pool_kernel_size=cfg.pool_kernel_size,
             )
             ctx.sparse_cache.set(self.layer_idx, sparse_k, sparse_v)
+            # Padded mode: record the pad-status of the columns we kept so the SPARSE
+            # step can mask any pad position that survived top-k. keep_idx is
+            # [B, Hkv, keep_num]; gather the per-row prefix pad mask along it.
+            if pad_mask is not None:
+                Hkv = old_k.shape[1]
+                pm = pad_mask[:, None, :].expand(-1, Hkv, -1)        # [B, Hkv, committed]
+                ctx.sparse_pad[self.layer_idx] = torch.gather(pm, 2, keep_idx)  # [B,Hkv,keep_num]
 
         # --- TASK 6 DRIFT REFERENCE CAPTURE -----------------------------------
         # Stash this layer's drift reference; the next SPARSE step compares the
@@ -162,7 +223,6 @@ def sparse_attention_forward(
         return out
 
     # --- SPARSE (state 2): attend current block to cat(sparse_prefix, current) -
-    ns = _model_ns(self)
     input_shape = hidden_states.shape[:-1]
     q_scaled, key_states, value_states = _project_qkv(
         self, hidden_states, position_embeddings, cache_position
@@ -198,10 +258,14 @@ def sparse_attention_forward(
         ctx.last_keep_ratio[self.layer_idx] = kr
 
     sk, sv = ctx.sparse_cache.get(self.layer_idx)
+    blk = key_states.shape[2]
+    prefix_pad = None  # bool real-mask [B, Hkv, prefix_len] for the prefix columns
     if sk is not None:
         # Sparse PREFIX (keep_ratio of committed context) + full current block.
         key_states = torch.cat([sk, key_states], dim=2)
         value_states = torch.cat([sv, value_states], dim=2)
+        if pad_mask is not None:
+            prefix_pad = ctx.sparse_pad[self.layer_idx]
     else:
         # No sparse prefix stored (filter never ran this block, or prefix empty):
         # fall back to the real committed prefix so the output stays correct.
@@ -209,24 +273,19 @@ def sparse_attention_forward(
         if old_k is not None:
             key_states = torch.cat([old_k, key_states], dim=2)
             value_states = torch.cat([old_v, value_states], dim=2)
+            if pad_mask is not None:
+                prefix_pad = pad_mask[:, None, :].expand(-1, old_k.shape[1], -1)
 
-    attention_interface = ns.eager_attention_forward
-    if self.config._attn_implementation != "eager":
-        attention_interface = ns.ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+    # Padded mode: build a per-head additive bias masking pad columns in the prefix.
+    # The current block is always real. Bias [B,Hkv,1,K] is repeat-interleaved up to
+    # [B,Hq,1,K] to match the post-repeat_kv attn weights. None => no masking.
+    attn_mask = None
+    if prefix_pad is not None:
+        B, Hkv = prefix_pad.shape[0], prefix_pad.shape[1]
+        block_real = torch.ones(B, Hkv, blk, dtype=torch.bool, device=prefix_pad.device)
+        real = torch.cat([prefix_pad, block_real], dim=2)            # [B, Hkv, K]
+        bias = _additive_bias(real, q_scaled.dtype)[:, :, None, :]   # [B,Hkv,1,K]
+        groups = q_scaled.shape[1] // Hkv
+        attn_mask = bias.repeat_interleave(groups, dim=1)            # [B,Hq,1,K]
 
-    # Bidirectional diffusion: no causal mask over the sparse-prefix + current block.
-    # `attention_interface` applies repeat_kv (GQA) internally, mirroring the official call.
-    attn_output, attn_weights = attention_interface(
-        self,
-        q_scaled,
-        key_states,
-        value_states,
-        None,
-        dropout=0.0,
-        scaling=self.scaling,
-        is_causal=False,
-        **kwargs,
-    )
-    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = self.o_proj(attn_output)
-    return attn_output, attn_weights
+    return _attend(self, ns, q_scaled, key_states, value_states, attn_mask, input_shape, **kwargs)

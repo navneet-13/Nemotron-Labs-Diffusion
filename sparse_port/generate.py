@@ -49,11 +49,18 @@ def sparse_generate(
     max_thinking_tokens=6000,
     causal_context=True,
     temperature=0.0,
+    attention_mask=None,
 ):
     """Faithful block-diffusion decode + column sparsity. Returns (output_ids, nfe).
 
     `output_ids` includes the prompt (matching the official `generate`).
-    """
+
+    `attention_mask` (Task 11): optional 2D bool/int mask [B, prompt_len] (1=real,
+    0=pad) for LEFT-PADDED batched prompts. When given, real prompt tokens are
+    right-aligned; we thread per-row `position_ids` (real positions, pads clamped to
+    0) and a committed-prefix pad mask (`ctx.key_pad_mask`) through every forward so
+    pad positions never influence a real token's attention or RoPE. None => the exact
+    single/uniform-prompt path (batch=1), unchanged."""
     ns = sys.modules[type(model).__module__]
     _get_num_transfer_tokens = ns._get_num_transfer_tokens
     _get_transfer_index = ns._get_transfer_index
@@ -66,6 +73,25 @@ def sparse_generate(
 
         x_accum = prompt_ids.clone()
         B = prompt_ids.shape[0]
+        prompt_len = prompt_ids.size(1)
+
+        # ---- Task 11: left-padded batched prompt support -----------------------
+        padded = attention_mask is not None
+        prompt_pos = None
+        if padded:
+            am = attention_mask.to(prompt_ids.device).bool()
+            real_len = am.sum(dim=1)                                  # [B] real tokens/row
+            # per-row prompt positions: 0..real_len-1 for real tokens; pads clamp to 0.
+            prompt_pos = (am.long().cumsum(dim=1) - 1).clamp(min=0)   # [B, prompt_len]
+            # committed-prefix pad mask seen by the attention forward; grows per block.
+            ctx.key_pad_mask = am.clone()
+
+        def _block_pos(start, length):
+            """Per-row absolute RoPE positions for x_accum[:, start:start+length].
+            Generated tokens are all real and follow the real prompt contiguously, so
+            row b's position = real_len[b] + (start - prompt_len) + arange(length)."""
+            offs = torch.arange(length, device=prompt_ids.device)
+            return (real_len + (start - prompt_len)).unsqueeze(1) + offs.unsqueeze(0)
 
         assert max_new_tokens % block_length == 0
         num_blocks = max_new_tokens // block_length
@@ -82,7 +108,12 @@ def sparse_generate(
         ctx.cache_state = 0
         if causal_context:
             _set_diffusion_lm(False)
-        output = model(prompt_ids, use_cache=True, use_causal_mask=causal_context)
+        if padded:
+            # Native causal+pad masking + per-row RoPE positions for the prefill.
+            output = model(prompt_ids, attention_mask=am.long(), position_ids=prompt_pos,
+                           use_cache=True, use_causal_mask=causal_context)
+        else:
+            output = model(prompt_ids, use_cache=True, use_causal_mask=causal_context)
         past_key_values = output.past_key_values
         if causal_context:
             _set_diffusion_lm(True)
@@ -131,11 +162,22 @@ def sparse_generate(
                 # budget: each inner denoise step (here) plus the one post-block causal
                 # refresh below. The initial causal prefill is excluded.
                 nfe += 1
-                logits_block = model(
-                    x_accum[:, block_slice],
-                    past_key_values=past_key_values,
-                    use_cache=False,
-                ).logits
+                if padded:
+                    # Bidirectional diffusion step: pad masking is applied inside the
+                    # sparse attention forward via ctx.key_pad_mask; here we only need
+                    # the correct per-row RoPE positions for the current block.
+                    logits_block = model(
+                        x_accum[:, block_slice],
+                        past_key_values=past_key_values,
+                        use_cache=False,
+                        position_ids=_block_pos(block_start, block_length),
+                    ).logits
+                else:
+                    logits_block = model(
+                        x_accum[:, block_slice],
+                        past_key_values=past_key_values,
+                        use_cache=False,
+                    ).logits
 
                 x0, transfer_idx = _get_transfer_index(
                     logits_block, temperature, mask_block_idx, x_accum[:, block_slice],
@@ -158,19 +200,43 @@ def sparse_generate(
                     if eos_mask.any(dim=1).any():
                         after_eos = eos_mask.cumsum(dim=1).bool()
                         mask_before = (block_tokens == mask_id) & ~after_eos
-                        if (eos_mask.any(dim=1) & ~mask_before.any(dim=1)).any():
+                        # Per-row "done" = has an EOS with no mask token before it.
+                        # BATCH-SAFE early stop: only break when EVERY row is done.
+                        # (The official loop breaks on `.any()`, which is fine at
+                        # batch=1 but for batch>1 would abandon the still-masked blocks
+                        # of unfinished rows, committing mask-token garbage. `.all()`
+                        # is identical to `.any()` when B==1, preserving batch=1 parity.)
+                        row_done = eos_mask.any(dim=1) & ~mask_before.any(dim=1)
+                        if bool(row_done.all()):
                             break
 
             # Post-block causal forward: refresh KV + seed next block. Always dense.
             ctx.cache_state = 0
             if causal_context:
                 _set_diffusion_lm(False)
-            output = model(
-                x_accum[:, block_slice],
-                past_key_values=past_key_values,
-                use_cache=True,
-                use_causal_mask=causal_context,
-            )
+            if padded:
+                # Full-length 2D mask over committed prefix + this block (block all
+                # real), plus per-row block positions, so the native causal mask masks
+                # pad KV and RoPE stays correct. Then extend the committed pad mask.
+                block_real = torch.ones(B, block_length, dtype=torch.bool,
+                                        device=prompt_ids.device)
+                post_am = torch.cat([ctx.key_pad_mask, block_real], dim=1)
+                output = model(
+                    x_accum[:, block_slice],
+                    attention_mask=post_am.long(),
+                    position_ids=_block_pos(block_start, block_length),
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    use_causal_mask=causal_context,
+                )
+                ctx.key_pad_mask = post_am
+            else:
+                output = model(
+                    x_accum[:, block_slice],
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    use_causal_mask=causal_context,
+                )
             past_key_values = output.past_key_values
             nfe += 1
 

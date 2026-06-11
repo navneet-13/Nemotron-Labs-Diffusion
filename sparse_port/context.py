@@ -18,10 +18,22 @@ class SparseContext:
         self.force_dense = False
         self.step = 0
         self.block_idx = 0
+        # Task 11 (batched padded eval): when batch>1 prompts are LEFT-padded to a
+        # common length, pad key positions must NOT be attended in the bidirectional
+        # denoise step. `key_pad_mask` is the bool real-mask [B, committed_len]
+        # (True=real token, False=pad) of the COMMITTED prefix held in
+        # past_key_values; it grows by block_length real tokens after each block.
+        # `sparse_pad[layer]` mirrors it for the per-layer stored sparse prefix
+        # columns ([B, Hkv, keep_num] bool) so the SPARSE step can mask any pad
+        # column that survived top-k selection. None => non-padded (batch=1) mode,
+        # in which the attention forward keeps its exact original behavior.
+        self.key_pad_mask = None
+        self.sparse_pad = [None] * num_layers
 
     def reset_block(self):
         self.sparse_cache.reset()
         self.dynamic_ref = [None] * len(self.dynamic_ref)
+        self.sparse_pad = [None] * len(self.sparse_pad)
 
     def compact(self, keep_mask):
         """Drop finished batch rows from all per-sequence sparse state, in lockstep.
@@ -42,3 +54,5 @@ class SparseContext:
         """
         self.sparse_cache.compact(keep_mask)
         self.dynamic_ref = [compact_rows(r, keep_mask) for r in self.dynamic_ref]
+        self.sparse_pad = [compact_rows(r, keep_mask) for r in self.sparse_pad]
+        self.key_pad_mask = compact_rows(self.key_pad_mask, keep_mask)
