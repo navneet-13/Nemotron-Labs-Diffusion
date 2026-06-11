@@ -18,3 +18,23 @@ def adaptive_keep_ratio(sim_val, tau, base_ratio=0.5, lo=0.1, hi=1.0):
     kr = max(lo, min(hi, base_ratio * factor))
     force_dense = sim_val < tau
     return kr, force_dense
+
+
+def cosine_drift_batched(ref, current):
+    """Per-row (per-sequence) cosine similarity -- NO scalar reduction (Phase 2).
+
+    ref/current: [B, F] -> returns a [B] tensor of per-row cosine sims, so each
+    sequence in the batch gets its own drift measurement (vs the scalar
+    batch-mean `cosine_drift`)."""
+    return torch.nn.functional.cosine_similarity(ref.float(), current.float(), dim=-1)  # [B]
+
+
+def adaptive_keep_ratio_batched(sims, tau, base_ratio=0.5, lo=0.1, hi=1.0):
+    """Vectorized per-row adaptive keep-ratio + force-dense gate (Phase 2).
+
+    sims: [B] per-sequence cosine sims -> returns (kr [B] float, force [B] bool).
+    Uses eps 1e-9 to match the scalar `adaptive_keep_ratio` convention in this repo."""
+    progress = (sims - tau) / (1.0 - tau + 1e-9)
+    kr = (base_ratio * (1.5 - progress)).clamp(lo, hi)        # [B]
+    force = sims < tau                                        # [B] bool
+    return kr, force

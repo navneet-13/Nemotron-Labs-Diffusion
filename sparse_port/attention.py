@@ -172,7 +172,25 @@ def sparse_attention_forward(
     # Compare this step's metric against the FILTER-time reference. Low similarity
     # (< tau) flags a dense refresh; the resulting keep_ratio is stashed for the
     # NEXT filter step. Uses the current block's value_states (pre-cat).
-    if cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
+    if cfg.batched and cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
+        # --- PHASE 2 PER-SEQUENCE DRIFT -------------------------------------
+        # No scalar batch-collapse: each row gets its own cosine sim, keep_ratio
+        # and force-dense flag. ref/current are both [B, F].
+        current = _drift_metric(cfg, hidden_states, value_states)
+        sims = adaptive.cosine_drift_batched(ctx.dynamic_ref[self.layer_idx], current)  # [B]
+        kr, force = adaptive.adaptive_keep_ratio_batched(sims, cfg.tau, cfg.base_ratio)  # [B],[B]
+        # DESIGN: ANY row drifting below tau triggers a whole-batch dense refresh.
+        # We share one cache_state across the batch, so we cannot refresh a single
+        # row; refreshing on `force.any()` keeps every drifting row served (at the
+        # cost of refreshing some non-drifting rows too).
+        ctx.force_dense = ctx.force_dense or bool(force.any())
+        # DESIGN: the batched selector gathers a RECTANGULAR [B, Hkv, keep_num, D]
+        # tensor, so it needs ONE keep_num for the whole batch. We quantize the
+        # per-row kr to `kr.max()` -- keep the MOST columns any row asks for -- so
+        # no row is under-served (the alternative, ragged per-row keep_num, would
+        # need padding). This is a deliberate, documented determinism choice.
+        ctx.last_keep_ratio[self.layer_idx] = float(kr.max())
+    elif cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
         current = _drift_metric(cfg, hidden_states, value_states)
         sim = adaptive.cosine_drift(ctx.dynamic_ref[self.layer_idx], current)
         kr, force = adaptive.adaptive_keep_ratio(sim, cfg.tau, cfg.base_ratio)
