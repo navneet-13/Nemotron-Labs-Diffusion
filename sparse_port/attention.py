@@ -1,0 +1,136 @@
+"""Bound replacement for `Ministral3Attention.forward` adding column-sparsity.
+
+Dense paths (cache_state 0 = passthrough, 1 = filter) delegate the *output* to the
+saved `self._orig_forward`, so numerics are bit-identical to the official model. The
+FILTER state additionally rebuilds the per-layer sparse prefix cache as a side effect.
+Only the SPARSE state (2) uses our own attention path: current queries attend to
+`cat(sparse_prefix, current_block)`.
+
+To stay faithful to the official forward we pull `apply_rotary_pos_emb`,
+`_get_llama_4_attn_scale`, `eager_attention_forward` and `ALL_ATTENTION_FUNCTIONS`
+straight out of the dynamically-loaded modeling module the attention class came from.
+"""
+import sys
+
+import torch
+
+from sparse_port.selection import sparse_topk_filtering
+
+
+def _model_ns(self):
+    """The dynamically-loaded modeling_ministral module that defines this attention class."""
+    return sys.modules[type(self).__module__]
+
+
+def _project_qkv(self, hidden_states, position_embeddings, cache_position):
+    """Replicate the official q/k/v projection + rotary + Llama-4 q scaling (forward L142-152).
+
+    Returns (q_scaled, key_states, value_states), each [B, H, S, D]; `q_scaled` already
+    carries the Llama-4 attention scale so importance scoring uses the same query the
+    dense path attends with."""
+    ns = _model_ns(self)
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+
+    query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+    cos, sin = position_embeddings
+    query_states, key_states = ns.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+    query_states = query_states * ns._get_llama_4_attn_scale(
+        cache_position,
+        self.config.rope_parameters.get("llama_4_scaling_beta"),
+        self.config.rope_parameters.get("original_max_position_embeddings"),
+    ).to(query_states.dtype)
+    return query_states, key_states, value_states
+
+
+def sparse_attention_forward(
+    self,
+    hidden_states,
+    position_embeddings,
+    attention_mask,
+    past_key_values=None,
+    cache_position=None,
+    use_cache=False,
+    **kwargs,
+):
+    ctx = getattr(self, "_sparse_ctx", None)
+
+    # --- DENSE PASSTHROUGH (parity guarantee) ---------------------------------
+    if ctx is None or not ctx.cfg.enabled or ctx.cache_state == 0:
+        return self._orig_forward(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    cfg = ctx.cfg
+    n_kv_heads = self.config.num_key_value_heads
+
+    # --- FILTER (state 1): dense output + rebuild sparse prefix cache ----------
+    if ctx.cache_state == 1:
+        out = self._orig_forward(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        q_scaled, key_states, value_states = _project_qkv(
+            self, hidden_states, position_embeddings, cache_position
+        )
+        keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
+        sparse_k, sparse_v, _ = sparse_topk_filtering(
+            q_scaled, key_states, value_states, keep_ratio, n_kv_heads,
+            per_head=cfg.per_head, pool_kernel_size=cfg.pool_kernel_size,
+        )
+        ctx.sparse_cache.set(self.layer_idx, sparse_k, sparse_v)
+
+        # --- TASK 6 DRIFT HOOK (intentionally not implemented in Task 4) -------
+        # When cfg.dynamic, capture this layer's drift reference here, e.g.
+        #   h_verify -> hidden_states[:, -1, :]
+        #   v_verify -> value_states[:, :, -1, :].reshape(B, -1)
+        # and stash into ctx.dynamic_ref[self.layer_idx]. No adaptive drift logic
+        # exists yet; Task 6 fills this in (and the SPARSE branch consumes it).
+        return out
+
+    # --- SPARSE (state 2): attend current block to cat(sparse_prefix, current) -
+    ns = _model_ns(self)
+    input_shape = hidden_states.shape[:-1]
+    q_scaled, key_states, value_states = _project_qkv(
+        self, hidden_states, position_embeddings, cache_position
+    )
+
+    sk, sv = ctx.sparse_cache.get(self.layer_idx)
+    if sk is not None:
+        key_states = torch.cat([sk, key_states], dim=2)
+        value_states = torch.cat([sv, value_states], dim=2)
+
+    attention_interface = ns.eager_attention_forward
+    if self.config._attn_implementation != "eager":
+        attention_interface = ns.ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+
+    # Bidirectional diffusion: no causal mask over the sparse-prefix + current block.
+    # `attention_interface` applies repeat_kv (GQA) internally, mirroring the official call.
+    attn_output, attn_weights = attention_interface(
+        self,
+        q_scaled,
+        key_states,
+        value_states,
+        None,
+        dropout=0.0,
+        scaling=self.scaling,
+        is_causal=False,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, attn_weights
