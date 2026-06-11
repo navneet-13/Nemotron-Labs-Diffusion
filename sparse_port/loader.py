@@ -1,5 +1,4 @@
 """Model loading helpers. Full model for E2E; tiny random model for fast CPU tests."""
-import os
 import torch
 
 MODEL_ID = "nvidia/Nemotron-Labs-Diffusion-8B"
