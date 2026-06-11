@@ -6,6 +6,13 @@ FILTER state additionally rebuilds the per-layer sparse prefix cache as a side e
 Only the SPARSE state (2) uses our own attention path: current queries attend to
 `cat(sparse_prefix, current_block)`.
 
+The pruned tensor is the COMMITTED-BLOCK KV PREFIX held in `past_key_values`
+(`past_key_values.layers[layer_idx].keys/.values`, official read path L160-162) -- the
+growing context that the inner denoise step re-attends every step. FILTER scores the
+current block's query against that prefix and stores keep_ratio of the prefix columns;
+SPARSE concatenates that sparse prefix with the current block's freshly-projected KV.
+The current block itself is always attended in full.
+
 To stay faithful to the official forward we pull `apply_rotary_pos_emb`,
 `_get_llama_4_attn_scale`, `eager_attention_forward` and `ALL_ATTENTION_FUNCTIONS`
 straight out of the dynamically-loaded modeling module the attention class came from.
@@ -20,6 +27,25 @@ from sparse_port.selection import sparse_topk_filtering
 def _model_ns(self):
     """The dynamically-loaded modeling_ministral module that defines this attention class."""
     return sys.modules[type(self).__module__]
+
+
+def _read_prefix(past_key_values, layer_idx):
+    """Read the committed-block KV prefix for this layer (official read path L160-162).
+
+    Returns (old_k, old_v), each [B, Hkv, S, D], already rope-applied by the official
+    cache. Returns (None, None) when there is no prefix to prune. Callers MUST NOT
+    re-apply rotary to `old_k` before concatenating with the current block's keys."""
+    if past_key_values is None:
+        return None, None
+    try:
+        layer = past_key_values.layers[layer_idx]
+    except (AttributeError, IndexError, TypeError):
+        return None, None
+    old_k = getattr(layer, "keys", None)
+    old_v = getattr(layer, "values", None)
+    if old_k is None or old_v is None or old_k.shape[-2] == 0:
+        return None, None
+    return old_k, old_v
 
 
 def _project_qkv(self, hidden_states, position_embeddings, cache_position):
@@ -84,15 +110,22 @@ def sparse_attention_forward(
             use_cache=use_cache,
             **kwargs,
         )
-        q_scaled, key_states, value_states = _project_qkv(
-            self, hidden_states, position_embeddings, cache_position
-        )
-        keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
-        sparse_k, sparse_v, _ = sparse_topk_filtering(
-            q_scaled, key_states, value_states, keep_ratio, n_kv_heads,
-            per_head=cfg.per_head, pool_kernel_size=cfg.pool_kernel_size,
-        )
-        ctx.sparse_cache.set(self.layer_idx, sparse_k, sparse_v)
+        old_k, old_v = _read_prefix(past_key_values, self.layer_idx)
+        if old_k is None:
+            # No committed prefix yet -> nothing to prune; SPARSE will be a no-op cat.
+            ctx.sparse_cache.set(self.layer_idx, None, None)
+        else:
+            q_scaled, _, _ = _project_qkv(
+                self, hidden_states, position_embeddings, cache_position
+            )
+            keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
+            # Score the current block's query against the PREFIX keys and keep
+            # keep_ratio of the prefix columns (the growing, re-attended context).
+            sparse_k, sparse_v, _ = sparse_topk_filtering(
+                q_scaled, old_k, old_v, keep_ratio, n_kv_heads,
+                per_head=cfg.per_head, pool_kernel_size=cfg.pool_kernel_size,
+            )
+            ctx.sparse_cache.set(self.layer_idx, sparse_k, sparse_v)
 
         # --- TASK 6 DRIFT HOOK (intentionally not implemented in Task 4) -------
         # When cfg.dynamic, capture this layer's drift reference here, e.g.
@@ -111,8 +144,16 @@ def sparse_attention_forward(
 
     sk, sv = ctx.sparse_cache.get(self.layer_idx)
     if sk is not None:
+        # Sparse PREFIX (keep_ratio of committed context) + full current block.
         key_states = torch.cat([sk, key_states], dim=2)
         value_states = torch.cat([sv, value_states], dim=2)
+    else:
+        # No sparse prefix stored (filter never ran this block, or prefix empty):
+        # fall back to the real committed prefix so the output stays correct.
+        old_k, old_v = _read_prefix(past_key_values, self.layer_idx)
+        if old_k is not None:
+            key_states = torch.cat([old_k, key_states], dim=2)
+            value_states = torch.cat([old_v, value_states], dim=2)
 
     attention_interface = ns.eager_attention_forward
     if self.config._attn_implementation != "eager":
