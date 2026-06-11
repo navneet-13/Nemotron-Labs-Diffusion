@@ -182,7 +182,29 @@ def sparse_generate(
             if eos_token_id is not None:
                 gen_so_far = x_accum[:, prompt_ids.size(1):]
                 is_eos = gen_so_far == eos_token_id
-                if is_eos.any(dim=1).all():
+                finished = is_eos.any(dim=1)            # [B] which rows hit EOS
+
+                # ---- Task 10 integration seam: per-sequence compaction ----------
+                # This is the genuine finish-detection point. `finished` is the
+                # per-row EOS mask; `keep_mask = ~finished` is exactly the boolean
+                # mask a batched driver would use to drop finished rows from
+                # x_accum / past_key_values. If those rows are dropped, the sparse
+                # state (sparse_cache + dynamic_ref) MUST be dropped in lockstep:
+                #     ctx.compact(keep_mask)
+                # THIS driver, however, does NOT drop rows mid-batch -- it keeps the
+                # batch rectangular and only returns once ALL rows are finished
+                # (block-diffusion requires every row to advance in step). It also
+                # rebuilds the sparse cache from scratch each block via
+                # reset_block(), so within-driver there is nothing to compact.
+                # Calling ctx.compact here while NOT also shrinking x_accum /
+                # past_key_values would DESYNC the sparse state, so it is deliberately
+                # left as a no-op hook. Task 11's batched eval path, which physically
+                # pads/groups prompts and may drop finished rows from the running
+                # batch, must call `ctx.compact(keep_mask)` at this same seam using
+                # the SAME mask it applies to input_ids and the KV cache.
+                keep_mask = ~finished  # noqa: F841  (consumed by the Task-11 driver)
+
+                if finished.all():
                     first_eos = is_eos.to(torch.int64).argmax(dim=1)
                     max_eos = first_eos.max().item()
                     return x_accum[:, : prompt_ids.size(1) + max_eos + 1], nfe
