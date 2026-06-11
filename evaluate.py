@@ -193,12 +193,35 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
         prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompt_ids = tokenizer(prompt, return_tensors="pt").input_ids.to(model.device)
 
-        out_ids, nfe = generate(
-            model, tokenizer, prompt_ids,
-            mode=args.mode, max_new_tokens=args.max_new_tokens,
-            block_length=args.block_length, threshold=args.threshold,
-            max_thinking_tokens=args.max_thinking_tokens,
-        )
+        if args.sparse:
+            # Lazy import so non-sparse runs are unaffected.
+            from sparse_port.config import SparseConfig
+            from sparse_port.generate import sparse_generate
+            sp_cfg = SparseConfig(
+                enabled=True,
+                keep_ratio=args.keep_ratio,
+                per_head=args.per_head,
+                pool_kernel_size=args.pool_kernel_size,
+                fixed_update=args.fixed_update,
+                dynamic=args.dynamic,
+                tau=args.tau,
+                base_ratio=0.5,
+                batched=args.sparse_batch,
+            )
+            n = _round_to_block(args.max_new_tokens, args.block_length)
+            out_ids, nfe = sparse_generate(
+                model, prompt_ids, sp_cfg,
+                max_new_tokens=n, block_length=args.block_length,
+                threshold=args.threshold, eos_token_id=tokenizer.eos_token_id,
+                max_thinking_tokens=args.max_thinking_tokens,
+            )
+        else:
+            out_ids, nfe = generate(
+                model, tokenizer, prompt_ids,
+                mode=args.mode, max_new_tokens=args.max_new_tokens,
+                block_length=args.block_length, threshold=args.threshold,
+                max_thinking_tokens=args.max_thinking_tokens,
+            )
         new_ids = out_ids[0, prompt_ids.shape[1]:]
         new_text = tokenizer.decode(new_ids, skip_special_tokens=True)
 
@@ -278,6 +301,25 @@ def main() -> None:
     p.add_argument("--threshold", type=float, default=None,
                    help="Override per-mode default confidence threshold (dlm/linear_spec)")
     p.add_argument("--max-thinking-tokens", type=int, default=6000)
+    # ── Column-sparse attention (sparse_port) ──────────────────────────────
+    p.add_argument("--sparse", action="store_true",
+                   help="Route generation through the column-sparse decoder (sparse_port)")
+    p.add_argument("--keep-ratio", type=float, default=0.5,
+                   help="Fraction of prefix key positions kept (-1 => adaptive). Sparse only.")
+    p.add_argument("--tau", type=float, default=0.9,
+                   help="Drift threshold for dynamic adaptive sparsity. Sparse only.")
+    p.add_argument("--fixed-update", type=int, default=8,
+                   help="Rebuild dense+sparse cache every N denoise steps (0 => block start only). Sparse only.")
+    p.add_argument("--dynamic", action="store_true",
+                   help="Enable adaptive-ratio drift gating. Sparse only.")
+    p.add_argument("--sparse-batch", action="store_true",
+                   help="Phase 2: per-sequence batched selection (batch>1). Sparse only.")
+    p.add_argument("--per-head", action="store_true", default=True,
+                   help="Per-KV-head importance (default on). Sparse only.")
+    p.add_argument("--no-per-head", dest="per_head", action="store_false",
+                   help="Disable per-head importance (use shared). Sparse only.")
+    p.add_argument("--pool-kernel-size", type=int, default=3,
+                   help="Max-pool importance kernel over seq (odd; 1 disables). Sparse only.")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--print-every", type=int, default=50, help="Progress every N problems")

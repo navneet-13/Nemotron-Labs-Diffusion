@@ -37,6 +37,7 @@ def _is_filter_step(cfg, i):
     return i % cfg.fixed_update == 0
 
 
+@torch.no_grad()
 def sparse_generate(
     model,
     prompt_ids,
