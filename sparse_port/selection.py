@@ -52,3 +52,25 @@ def sparse_topk_filtering(query_states, dense_k, dense_v, keep_ratio, n_kv_heads
     sparse_k = torch.gather(dense_k, 2, gather_idx)
     sparse_v = torch.gather(dense_v, 2, gather_idx)
     return sparse_k, sparse_v, keep_indices
+
+
+def sparse_topk_filtering_batched(query_states, dense_k, dense_v, keep_ratio, n_kv_heads,
+                                  per_head=True, pool_kernel_size=3):
+    """Per-sequence selection: NO batch consensus, each row keeps its OWN columns.
+
+    Unlike `sparse_topk_filtering` there is no `importance.mean(dim=0)`; the top-k is
+    taken per-row so the two sequences in a batch may keep different prefix positions.
+    keep_num is equal across rows (only the indices differ), so the gathered output is
+    rectangular [B, n_kv_heads, keep_num, D] and SDPA handles the per-row index variation
+    natively. Returns (sparse_k, sparse_v, keep_indices) with keep_indices
+    [B, n_kv_heads, keep_num]."""
+    B, Hkv, S, D = dense_k.shape
+    keep_num = max(1, int(round(S * keep_ratio)))
+    imp = head_importance(query_states, dense_k, n_kv_heads, per_head=per_head)  # [B,Hkv,S] or [B,S]
+    if not per_head:
+        imp = imp.unsqueeze(1).expand(B, Hkv, S)
+    idx = _select_indices(imp, keep_num, pool_kernel_size)        # [B, Hkv, keep_num]
+    gather_idx = idx.unsqueeze(-1).expand(-1, -1, -1, D)
+    sparse_k = torch.gather(dense_k, 2, gather_idx)
+    sparse_v = torch.gather(dense_v, 2, gather_idx)
+    return sparse_k, sparse_v, idx

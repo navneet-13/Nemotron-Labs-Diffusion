@@ -22,7 +22,7 @@ import sys
 import torch
 
 from sparse_port import adaptive
-from sparse_port.selection import sparse_topk_filtering
+from sparse_port.selection import sparse_topk_filtering, sparse_topk_filtering_batched
 
 
 def _model_ns(self):
@@ -143,7 +143,10 @@ def sparse_attention_forward(
                 keep_ratio = cfg.keep_ratio if cfg.keep_ratio > 0 else cfg.base_ratio
             # Score the current block's query against the PREFIX keys and keep
             # keep_ratio of the prefix columns (the growing, re-attended context).
-            sparse_k, sparse_v, _ = sparse_topk_filtering(
+            # cfg.batched (Phase 2) selects per-sequence columns (no batch consensus);
+            # the gathered prefix stays rectangular [B, Hkv, keep_num, D] either way.
+            select_fn = sparse_topk_filtering_batched if cfg.batched else sparse_topk_filtering
+            sparse_k, sparse_v, _ = select_fn(
                 q_scaled, old_k, old_v, keep_ratio, n_kv_heads,
                 per_head=cfg.per_head, pool_kernel_size=cfg.pool_kernel_size,
             )
