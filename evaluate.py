@@ -189,6 +189,19 @@ def generate(model, tokenizer, prompt_ids, mode: str, max_new_tokens: int,
     raise ValueError(f"unknown mode {mode!r}")
 
 
+def _sparse_base_ratio(args) -> float:
+    """Resolve the adaptive `base_ratio` for the sparse config.
+
+    Precedence: explicit --base-ratio wins; otherwise under --dynamic a positive
+    --keep-ratio is reused as the base (so `--dynamic --keep-ratio 0.3` is honored
+    instead of silently falling back to 0.5); otherwise 0.5."""
+    if args.base_ratio is not None:
+        return args.base_ratio
+    if args.dynamic and args.keep_ratio and args.keep_ratio > 0:
+        return args.keep_ratio
+    return 0.5
+
+
 def run_one_task(model, tokenizer, task: Task, args) -> dict:
     from datasets import load_dataset
 
@@ -231,7 +244,8 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
             sp_cfg = SparseConfig(
                 enabled=True, keep_ratio=args.keep_ratio, per_head=args.per_head,
                 pool_kernel_size=args.pool_kernel_size, fixed_update=args.fixed_update,
-                dynamic=args.dynamic, tau=args.tau, base_ratio=0.5, batched=True,
+                dynamic=args.dynamic, tau=args.tau,
+                base_ratio=_sparse_base_ratio(args), batched=True,
             )
             out_ids, nfe = sparse_generate(
                 model, batch_ids, sp_cfg, max_new_tokens=n_tok,
@@ -298,7 +312,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
                 fixed_update=args.fixed_update,
                 dynamic=args.dynamic,
                 tau=args.tau,
-                base_ratio=0.5,
+                base_ratio=_sparse_base_ratio(args),
                 batched=args.sparse_batch,
             )
             n = _round_to_block(args.max_new_tokens, args.block_length)
@@ -398,7 +412,12 @@ def main() -> None:
     p.add_argument("--sparse", action="store_true",
                    help="Route generation through the column-sparse decoder (sparse_port)")
     p.add_argument("--keep-ratio", type=float, default=0.5,
-                   help="Fraction of prefix key positions kept (-1 => adaptive). Sparse only.")
+                   help="Fraction of prefix key positions kept (-1 => adaptive). Under "
+                        "--dynamic a positive value also seeds the adaptive base_ratio "
+                        "(unless --base-ratio is given). Sparse only.")
+    p.add_argument("--base-ratio", type=float, default=None,
+                   help="Base ratio for the --dynamic adaptive formula. Overrides the "
+                        "value derived from --keep-ratio; defaults to 0.5. Sparse only.")
     p.add_argument("--tau", type=float, default=0.9,
                    help="Drift threshold for dynamic adaptive sparsity. Sparse only.")
     p.add_argument("--fixed-update", type=int, default=8,

@@ -1,5 +1,9 @@
 import torch
-from sparse_port.selection import head_importance, sparse_topk_filtering
+from sparse_port.selection import (
+    head_importance,
+    sparse_topk_filtering,
+    sparse_topk_filtering_batched,
+)
 
 
 def _kv(B, Hkv, S, D):
@@ -42,4 +46,34 @@ def test_gather_matches_index():
     sk, sv, idx = sparse_topk_filtering(q, k, v, keep_ratio=0.5, n_kv_heads=2,
                                         per_head=True, pool_kernel_size=1)
     exp = torch.gather(k, 2, idx.unsqueeze(-1).expand(-1, -1, -1, k.shape[-1]))
+    assert torch.equal(sk, exp)
+
+
+def test_per_head_false_consensus():
+    """per_head=False (shared importance across heads) still yields the rectangular
+    [B, Hkv, keep_num] index tensor and a correct gather."""
+    B, Hkv, S, D = 2, 2, 40, 16
+    q = torch.randn(B, 4, 8, D); k = _kv(B, Hkv, S, D); v = _kv(B, Hkv, S, D)
+    sk, sv, idx = sparse_topk_filtering(q, k, v, keep_ratio=0.5, n_kv_heads=Hkv,
+                                        per_head=False, pool_kernel_size=1)
+    keep_num = round(S * 0.5)
+    assert idx.shape == (B, Hkv, keep_num)
+    assert sk.shape == (B, Hkv, keep_num, D) and sv.shape == (B, Hkv, keep_num, D)
+    # Shared importance => every head keeps the SAME columns.
+    assert torch.equal(idx[0, 0], idx[0, 1])
+    exp = torch.gather(k, 2, idx.unsqueeze(-1).expand(-1, -1, -1, D))
+    assert torch.equal(sk, exp)
+
+
+def test_per_head_false_batched():
+    """The batched selector with per_head=False exercises the imp.unsqueeze(1).expand
+    path; output stays rectangular and gather matches the returned indices."""
+    B, Hkv, S, D = 2, 2, 40, 16
+    q = torch.randn(B, 4, 8, D); k = _kv(B, Hkv, S, D); v = _kv(B, Hkv, S, D)
+    sk, sv, idx = sparse_topk_filtering_batched(q, k, v, keep_ratio=0.5, n_kv_heads=Hkv,
+                                                per_head=False, pool_kernel_size=1)
+    keep_num = round(S * 0.5)
+    assert idx.shape == (B, Hkv, keep_num)
+    assert sk.shape == (B, Hkv, keep_num, D) and sv.shape == (B, Hkv, keep_num, D)
+    exp = torch.gather(k, 2, idx.unsqueeze(-1).expand(-1, -1, -1, D))
     assert torch.equal(sk, exp)

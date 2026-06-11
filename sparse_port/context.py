@@ -33,6 +33,10 @@ class SparseContext:
     def reset_block(self):
         self.sparse_cache.reset()
         self.dynamic_ref = [None] * len(self.dynamic_ref)
+        # Clear the per-layer chosen keep_ratio too, so each new block's FIRST filter
+        # genuinely falls back to base_ratio (Sparse-dLLM per-block-fresh intent; matches
+        # the "fall back to base_ratio on the first filter" comment in attention.py).
+        self.last_keep_ratio = [None] * len(self.last_keep_ratio)
         self.sparse_pad = [None] * len(self.sparse_pad)
 
     def compact(self, keep_mask):

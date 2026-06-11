@@ -46,7 +46,7 @@ def sparse_generate(
     block_length=8,
     threshold=0.9,
     eos_token_id=None,
-    max_thinking_tokens=6000,
+    max_thinking_tokens=6000,  # signature-compat with the official generate; NOT consumed by the sparse driver
     causal_context=True,
     temperature=0.0,
     attention_mask=None,

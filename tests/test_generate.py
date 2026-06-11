@@ -160,3 +160,61 @@ def test_drift_below_tau_forces_extra_dense_refreshes(tiny):
     filters_no_drift = _count_filters(1.0)   # sim >= tau -> never force dense
     filters_forced = _count_filters(0.0)     # sim <  tau -> force dense every sparse step
     assert filters_forced > filters_no_drift
+
+
+def test_dynamic_uses_keep_ratio_as_base(tiny):
+    """Under --dynamic, base_ratio (seeded from keep_ratio in evaluate.py) must reach the
+    adaptive formula: spy adaptive.adaptive_keep_ratio and assert it sees base_ratio=0.3,
+    not the 0.5 default."""
+    import sparse_port.adaptive as adaptive
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    seen = []
+    orig = adaptive.adaptive_keep_ratio
+
+    def spy(sim_val, tau, base_ratio=0.5, lo=0.1, hi=1.0):
+        seen.append(base_ratio)
+        return orig(sim_val, tau, base_ratio, lo, hi)
+
+    adaptive.adaptive_keep_ratio = spy
+    try:
+        # fixed_update=2 -> i=0 FILTER (sets dynamic_ref), i=1 SPARSE (drift gating fires).
+        sparse_generate(
+            model, prompt,
+            SparseConfig(keep_ratio=-1.0, dynamic=True, tau=0.9,
+                         base_ratio=0.3, fixed_update=2, pool_kernel_size=1),
+            max_new_tokens=16, block_length=8)
+    finally:
+        adaptive.adaptive_keep_ratio = orig
+
+    assert seen, "adaptive_keep_ratio was never called at a SPARSE step"
+    assert all(abs(b - 0.3) < 1e-9 for b in seen)
+
+
+def test_v_verify_drift_metric(tiny):
+    """_drift_metric under v_verify returns value_states[:, :, -1, :].reshape(B, -1), and a
+    tiny-model dynamic v_verify generate run completes without error."""
+    from sparse_port.attention import _drift_metric
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+
+    B, S, H = 2, 5, 12
+    Hkv, D = 2, 6
+    hidden_states = torch.randn(B, S, H)
+    value_states = torch.randn(B, Hkv, S, D)
+    cfg = SparseConfig(dynamic=True, dynamic_scheme="v_verify")
+    metric = _drift_metric(cfg, hidden_states, value_states)
+    assert metric.shape == (B, Hkv * D)
+    assert torch.equal(metric, value_states[:, :, -1, :].reshape(B, -1))
+
+    model, mcfg = tiny
+    prompt = torch.randint(0, mcfg.vocab_size, (1, 8))
+    out, nfe = sparse_generate(
+        model, prompt,
+        SparseConfig(keep_ratio=-1.0, dynamic=True, dynamic_scheme="v_verify",
+                     tau=0.9, fixed_update=0),
+        max_new_tokens=16, block_length=8)
+    assert out.shape[1] >= 8 and nfe > 0

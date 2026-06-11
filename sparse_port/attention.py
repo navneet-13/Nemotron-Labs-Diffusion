@@ -154,7 +154,7 @@ def sparse_attention_forward(
         # dynamic drift reference (needs value_states for v_verify), OR need the
         # block's K/V to attend a pad-masked dense prefix ourselves.
         q_scaled = key_states = value_states = None
-        need_proj = old_k is not None or cfg.dynamic or (pad_mask is not None and old_k is not None)
+        need_proj = old_k is not None or cfg.dynamic
         if need_proj:
             q_scaled, key_states, value_states = _project_qkv(
                 self, hidden_states, position_embeddings, cache_position
