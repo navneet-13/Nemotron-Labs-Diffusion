@@ -1,5 +1,5 @@
 """Mutable per-run / per-layer state, stashed on each attention module as `._sparse_ctx`."""
-from sparse_port.cache import SparseKVCache
+from sparse_port.cache import SparseKVCache, compact_rows
 
 
 class SparseContext:
@@ -41,6 +41,4 @@ class SparseContext:
         scalar flag, not per-row, so it is left as-is.
         """
         self.sparse_cache.compact(keep_mask)
-        self.dynamic_ref = [
-            r[keep_mask] if r is not None else None for r in self.dynamic_ref
-        ]
+        self.dynamic_ref = [compact_rows(r, keep_mask) for r in self.dynamic_ref]

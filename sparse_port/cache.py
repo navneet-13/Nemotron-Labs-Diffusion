@@ -31,9 +31,8 @@ class SparseKVCache:
         compacted input_ids / past_key_values held by the caller.
         """
         for i in range(len(self.k)):
-            if self.k[i] is not None:
-                self.k[i] = self.k[i][keep_mask]
-                self.v[i] = self.v[i][keep_mask]
+            self.k[i] = compact_rows(self.k[i], keep_mask)
+            self.v[i] = compact_rows(self.v[i], keep_mask)
 
 
 def compact_rows(tensor, keep_mask):
