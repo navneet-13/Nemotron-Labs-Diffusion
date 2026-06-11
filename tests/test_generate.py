@@ -84,8 +84,8 @@ def test_adaptive_generate_runs_and_varies_ratio(tiny):
     assert out.shape[1] >= 8 and nfe > 0
 
 
-def test_adaptive_low_tau_keeps_fewer_than_high_tau(tiny):
-    """Lower tau should not crash and should not keep MORE columns than near-1 tau on avg."""
+def test_adaptive_high_and_low_tau_both_run(tiny):
+    """Both a near-1 tau and a low tau must drive the adaptive path without crashing."""
     from sparse_port.generate import sparse_generate
     from sparse_port.config import SparseConfig
     model, cfg = tiny

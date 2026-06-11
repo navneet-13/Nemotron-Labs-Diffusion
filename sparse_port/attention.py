@@ -30,6 +30,15 @@ def _model_ns(self):
     return sys.modules[type(self).__module__]
 
 
+def _drift_metric(cfg, hidden_states, value_states):
+    """The per-layer drift metric (Task 6). FILTER stores this (detached) as the
+    reference; SPARSE recomputes it for the current step. Both sites MUST call this
+    so ref and current always use the identical scheme."""
+    if cfg.dynamic_scheme == "v_verify":
+        return value_states[:, :, -1, :].reshape(value_states.shape[0], -1)
+    return hidden_states[:, -1, :]  # h_verify
+
+
 def _read_prefix(past_key_values, layer_idx):
     """Read the committed-block KV prefix for this layer (official read path L160-162).
 
@@ -145,11 +154,7 @@ def sparse_attention_forward(
         # current metric against it (see SPARSE branch below). reset_block() clears
         # these per block.
         if cfg.dynamic:
-            B = hidden_states.shape[0]
-            if cfg.dynamic_scheme == "v_verify":
-                ref = value_states[:, :, -1, :].reshape(B, -1)
-            else:  # h_verify
-                ref = hidden_states[:, -1, :]
+            ref = _drift_metric(cfg, hidden_states, value_states)
             ctx.dynamic_ref[self.layer_idx] = ref.detach()
         return out
 
@@ -165,13 +170,8 @@ def sparse_attention_forward(
     # (< tau) flags a dense refresh; the resulting keep_ratio is stashed for the
     # NEXT filter step. Uses the current block's value_states (pre-cat).
     if cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
-        B = hidden_states.shape[0]
-        if cfg.dynamic_scheme == "v_verify":
-            current = value_states[:, :, -1, :].reshape(B, -1)
-        else:  # h_verify
-            current = hidden_states[:, -1, :]
-        reduce = getattr(cfg, "dynamic_eval", "mean")
-        sim = adaptive.cosine_drift(ctx.dynamic_ref[self.layer_idx], current, reduce=reduce)
+        current = _drift_metric(cfg, hidden_states, value_states)
+        sim = adaptive.cosine_drift(ctx.dynamic_ref[self.layer_idx], current)
         kr, force = adaptive.adaptive_keep_ratio(sim, cfg.tau, cfg.base_ratio)
         ctx.force_dense = ctx.force_dense or force
         ctx.last_keep_ratio[self.layer_idx] = kr
