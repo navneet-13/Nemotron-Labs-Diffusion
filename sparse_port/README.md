@@ -54,8 +54,14 @@ batch is exact.
 
 ### Correctness
 
-- **Provably exact masking:** a single prompt LEFT-padded with 32 pad tokens
-  (`batch=1`, `--sparse-batch`) reproduces the unpadded output **token-for-token**.
+- **Masking is argmax/accuracy-preserving:** real-position prefill logits and the cached
+  prefix-K match the unpadded run to bf16 epsilon (argmax identical), so left-padding
+  does not change which token is committed. Full greedy sequences on the bf16 8B model
+  may still diverge after ~16 tokens purely from bf16 batched-GEMM nondeterminism (a
+  reduction-order effect of batching, **not** a masking bug). Verified deterministically
+  on the tiny **fp32** CPU model, where there is no batched-GEMM nondeterminism:
+  `sparse_generate` on a prompt LEFT-padded with K pad tokens reproduces the unpadded
+  generation **token-for-token** (`tests/test_batched_eval.py::test_left_pad_masking_parity_fp32_tiny`).
 - **Batched vs batch=1 (gsm8k-40, keep_ratio=0.5):** accuracy **70.00% (batched bs=8) ==
   70.00% (batch=1)**. Per-problem answers match on every item except problems the model
   fails either way, where bf16 batched-GEMM nondeterminism diverges (expected, benign).
