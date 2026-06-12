@@ -112,3 +112,44 @@ def test_reactive_disabled_equals_deferred(tiny):
             model, prompt, SparseConfig(reactive_drift=False, **kw),
             max_new_tokens=16, block_length=8)
         assert torch.equal(out_default, out_explicit) and nfe_d == nfe_e, f"config {kw}"
+
+
+def test_reactive_mlp_dense_step_is_dense(tiny):
+    """Regression: on the post-block causal refresh the generate loop sets
+    ctx.cache_state=0, but attention returns via the dense passthrough BEFORE
+    _reactive_drift_step runs, so ctx.layer_cache_state[L] is STALE (the last denoise
+    step's value, usually 2=sparse). The MLP must NOT use that stale state on a dense
+    (cache_state==0) forward -- it must run dense (_orig_forward), or it corrupts the
+    refreshed KV cache / next-block seed. Mirrors the exact loop sequence."""
+    from sparse_port.config import SparseConfig
+    from sparse_port.patch import apply_sparse_patch, remove_sparse_patch
+    model, _ = tiny
+    sp = SparseConfig(keep_ratio=-1, dynamic=True, tau=0.9, reactive_drift=True,
+                      mlp_sparse=True, mlp_keep_ratio=0.5)
+    ctx = apply_sparse_patch(model, sp)
+    try:
+        mlp = next(m for m in model.modules()
+                   if hasattr(m, "gate_proj") and hasattr(m, "down_proj")
+                   and hasattr(m, "_orig_forward"))
+        L = mlp.layer_idx
+        H = mlp.gate_proj.weight.shape[1]
+
+        # 1) A FILTER denoise step populates the delta caches (mlp_idx/stale_act/out_cache)
+        #    from a DIFFERENT input, so a wrongly-taken delta path would be detectably stale.
+        x_filter = torch.randn(1, 4, H)
+        ctx.cache_state = 1
+        ctx.layer_cache_state[L] = 1
+        mlp.forward(x_filter)
+        assert ctx.mlp_idx[L] is not None, "FILTER step did not populate the MLP delta cache"
+
+        # 2) Post-block dense refresh: loop sets ctx.cache_state=0, but layer_cache_state[L]
+        #    still holds the stale 2 (sparse) from the prior denoise step.
+        ctx.layer_cache_state[L] = 2
+        ctx.cache_state = 0
+        x_refresh = torch.randn(1, 4, H)
+        out = mlp.forward(x_refresh)
+        dense = mlp._orig_forward(x_refresh)
+        assert torch.allclose(out, dense, atol=1e-5), \
+            "reactive MLP used stale layer_cache_state on a dense (cache_state==0) refresh"
+    finally:
+        remove_sparse_patch(model)

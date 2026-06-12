@@ -64,7 +64,15 @@ def sparse_mlp_forward(self, x):
     # (ctx.layer_cache_state[L]) so the MLP filters/sparse-attends in lockstep with its
     # own attention layer. Deferred mode (and before the first forward sets it): use the
     # loop-scheduled shared ctx.cache_state -- byte-identical to the original.
-    if cfg.reactive_drift and cfg.dynamic and ctx.layer_cache_state[L] is not None:
+    #
+    # CRITICAL: only honor the per-layer reactive state on DENOISE steps (ctx.cache_state
+    # in {1,2}). On a dense forward the generate loop sets ctx.cache_state=0 and attention
+    # returns via the passthrough BEFORE _reactive_drift_step runs, so layer_cache_state[L]
+    # is STALE (the last denoise step's value, usually 2). Gating on ctx.cache_state != 0
+    # makes the MLP fall through to the dense _orig_forward on the post-block causal
+    # refresh, keeping the refreshed KV cache / next-block seed correct.
+    if (cfg.reactive_drift and cfg.dynamic and ctx.cache_state != 0
+            and ctx.layer_cache_state[L] is not None):
         cache_state = ctx.layer_cache_state[L]
     else:
         cache_state = ctx.cache_state
