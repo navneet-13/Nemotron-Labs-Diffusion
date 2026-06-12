@@ -43,3 +43,24 @@ approximates — potentially fewer stale-cache errors at block/content transitio
 Run gsm8k-200, attention-adaptive (tau 0.9) + adaptive-MLP, with `reactive_drift` False vs
 True; compare accuracy (and %SPARSE / realized FLOP). Keep whichever wins as the default;
 the flag preserves the other.
+
+## A/B Results (gsm8k-200, attn-adaptive τ=0.9 + adaptive-MLP, block 8, threshold 0.9)
+
+| base_ratio | deferred (`reactive_drift=False`) | reactive (`reactive_drift=True`, Sparse-dLLM) | Δ |
+|---|---|---|---|
+| 0.5 | 91.00% | 91.50% | +0.5 |
+| 0.7 | 89.50% | 90.50% | +1.0 |
+
+**Finding:** the reactive same-step method is consistently better by +0.5–1.0 pt (same sign on
+both base ratios), but the margin is within the n=200 sampling-noise band (~±1.5 pt) we measured
+elsewhere. Directionally real and more principled (refresh at the step drift is detected, not one
+step late) + faithful to Sparse-dLLM. NFE/TPF essentially unchanged between methods.
+
+**Recommendation:** adopt reactive as the method (it's the faithful Sparse-dLLM design and never
+worse here), but keep `reactive_drift=False` as the default-for-revert via the flag and tag
+`drift-deferred-v1`. A larger-sample or multi-benchmark run would be needed to call the gain
+statistically significant rather than directional.
+
+Note: a real bug was found+fixed in reactive+mlp_sparse before these numbers — the post-block
+dense refresh was running the MLP delta path on a stale per-layer cache_state (commit 789a025);
+these results are post-fix.
