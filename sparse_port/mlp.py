@@ -42,8 +42,17 @@ def sparse_mlp_forward(self, x):
         kept neurons; cache idx / stale_act[idx] / full out. Return the full out.
       - cache_state 2 (SPARSE) -> recompute kept neurons only, add the delta of their
         change since filter-time onto the cached full out. Dropped neurons stay frozen.
-    At mlp_keep_ratio=1.0 this is EXACTLY dense: out_cache + down(fresh - stale) over
-    ALL neurons == down(fresh).
+
+    Keep-ratio choice at the FILTER step (mirrors Sparse-dLLM decoder L1626-1633):
+      - ADAPTIVE attention mode (cfg.adaptive: keep_ratio == -1 or dynamic) -> the MLP
+        follows ATTENTION'S per-step computed ratio, read from
+        ctx.last_keep_ratio[layer_idx] (attention stashes it before the MLP runs in the
+        same layer), falling back to cfg.base_ratio on the first filter of a block.
+      - STATIC (non-adaptive) attention mode -> the MLP uses the configured fixed
+        cfg.mlp_keep_ratio. `mlp_keep_ratio` is thus the documented override ONLY for
+        static mode.
+    At ratio==1.0 (static mlp_keep_ratio=1.0) this is EXACTLY dense: out_cache +
+    down(fresh - stale) over ALL neurons == down(fresh).
     """
     ctx = getattr(self, "_sparse_ctx", None)
     if ctx is None or not ctx.cfg.enabled or not ctx.cfg.mlp_sparse or ctx.cache_state == 0:
@@ -61,7 +70,12 @@ def sparse_mlp_forward(self, x):
         up = self.up_proj(x)
         act = self.act_fn(gate) * up                 # [B,T,I]
         out_full = self.down_proj(act)               # [B,T,H]
-        idx = mlp_topk_indices(act, self._down_norms, cfg.mlp_keep_ratio)
+        if cfg.adaptive:
+            # Adaptive mode: follow attention's per-step ratio (mirrors Sparse-dLLM decoder L1626-1633).
+            kr = ctx.last_keep_ratio[L] if ctx.last_keep_ratio[L] is not None else cfg.base_ratio
+        else:
+            kr = cfg.mlp_keep_ratio
+        idx = mlp_topk_indices(act, self._down_norms, kr)
         ctx.mlp_idx[L] = idx
         ctx.mlp_stale_act[L] = act[..., idx].detach()
         ctx.mlp_out_cache[L] = out_full.detach()

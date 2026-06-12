@@ -97,16 +97,18 @@ def test_sparse_generate_with_mlp(tiny):
     denoise step, so sparse_generate needs NO change to drive it.
 
     1) attention-adaptive + mlp_sparse keep=0.5 generates without error (shape ok, nfe>0).
-    2) attention-adaptive + mlp_sparse keep=1.0 is TOKEN-FOR-TOKEN identical to the same
-       attention-adaptive config with mlp_sparse=False. MLP keep=1.0 is exact dense, so
-       adding it must not perturb the attention path at all.
+    2) In STATIC attention mode, mlp_sparse keep=1.0 is TOKEN-FOR-TOKEN identical to the
+       same static config with mlp_sparse=False. MLP keep=1.0 is exact dense, so adding
+       it must not perturb the attention path at all. (Static mode is where mlp_keep_ratio
+       is honored as a fixed value, so keep=1.0 genuinely holds; in adaptive mode the MLP
+       follows attention's per-step ratio instead and would prune.)
     """
     from sparse_port.generate import sparse_generate
     from sparse_port.config import SparseConfig
     model, cfg = tiny
     prompt = torch.randint(0, cfg.vocab_size, (1, 8))
 
-    # 1) runs + shape + nfe
+    # 1) adaptive + mlp runs + shape + nfe
     out, nfe = sparse_generate(
         model, prompt,
         SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9,
@@ -114,16 +116,46 @@ def test_sparse_generate_with_mlp(tiny):
         max_new_tokens=16, block_length=8)
     assert out.shape[1] >= 8 and nfe > 0
 
-    # 2) mlp keep=1.0 exact == attention-only (no mlp)
-    base = SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9)
+    # 2) STATIC mode: mlp keep=1.0 exact == attention-only (no mlp)
+    base = SparseConfig(enabled=True, keep_ratio=0.5, fixed_update=2)
     out_attn_only, _ = sparse_generate(model, prompt, base,
                                        max_new_tokens=16, block_length=8)
     out_mlp_keepall, _ = sparse_generate(
         model, prompt,
-        SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9,
+        SparseConfig(enabled=True, keep_ratio=0.5, fixed_update=2,
                      mlp_sparse=True, mlp_keep_ratio=1.0),
         max_new_tokens=16, block_length=8)
     assert torch.equal(out_attn_only, out_mlp_keepall)
+
+
+def test_adaptive_mlp_follows_attention_ratio(tiny, monkeypatch):
+    """In adaptive mode the MLP must NOT use the fixed cfg.mlp_keep_ratio; it follows
+    attention's per-step ratio (stashed in ctx.last_keep_ratio) / base_ratio. Record the
+    keep_ratio passed to mlp_topk_indices and assert none equal the fixed 0.123."""
+    import sparse_port.mlp as mlp_mod
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    seen = []
+    orig = mlp_mod.mlp_topk_indices
+
+    def recording(act, down_norms, keep_ratio):
+        seen.append(float(keep_ratio))
+        return orig(act, down_norms, keep_ratio)
+
+    monkeypatch.setattr(mlp_mod, "mlp_topk_indices", recording)
+
+    sparse_generate(
+        model, prompt,
+        SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9,
+                     mlp_sparse=True, mlp_keep_ratio=0.123),
+        max_new_tokens=16, block_length=8)
+
+    assert seen, "MLP FILTER step never ran"
+    assert all(abs(r - 0.123) > 1e-9 for r in seen), \
+        f"adaptive MLP used the fixed cfg.mlp_keep_ratio: {seen}"
 
 
 def test_mlp_delta_half_keeps_shape_and_runs(tiny):
