@@ -15,3 +15,5 @@ def test_evaluate_help_lists_sparse_flags():
     assert "--sparse" in out.stdout
     assert "--keep-ratio" in out.stdout
     assert "--tau" in out.stdout
+    assert "--mlp-sparse" in out.stdout
+    assert "--mlp-keep-ratio" in out.stdout

@@ -246,6 +246,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
                 pool_kernel_size=args.pool_kernel_size, fixed_update=args.fixed_update,
                 dynamic=args.dynamic, tau=args.tau,
                 base_ratio=_sparse_base_ratio(args), batched=True,
+                mlp_sparse=args.mlp_sparse, mlp_keep_ratio=args.mlp_keep_ratio,
             )
             out_ids, nfe = sparse_generate(
                 model, batch_ids, sp_cfg, max_new_tokens=n_tok,
@@ -314,6 +315,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
                 tau=args.tau,
                 base_ratio=_sparse_base_ratio(args),
                 batched=args.sparse_batch,
+                mlp_sparse=args.mlp_sparse, mlp_keep_ratio=args.mlp_keep_ratio,
             )
             n = _round_to_block(args.max_new_tokens, args.block_length)
             out_ids, nfe = sparse_generate(
@@ -436,6 +438,12 @@ def main() -> None:
                    help="Disable per-head importance (use shared). Sparse only.")
     p.add_argument("--pool-kernel-size", type=int, default=3,
                    help="Max-pool importance kernel over seq (odd; 1 disables). Sparse only.")
+    p.add_argument("--mlp-sparse", action="store_true",
+                   help="Enable delta-cache MLP column-sparsity (shares attention's "
+                        "cache_state/drift schedule). Sparse only.")
+    p.add_argument("--mlp-keep-ratio", type=float, default=0.5,
+                   help="Fraction of SwiGLU intermediate neurons kept on SPARSE steps "
+                        "(1.0 == exact dense). Needs --mlp-sparse. Sparse only.")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--print-every", type=int, default=50, help="Progress every N problems")

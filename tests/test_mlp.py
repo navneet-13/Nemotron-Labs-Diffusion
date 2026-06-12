@@ -65,6 +65,40 @@ def test_mlp_disabled_is_passthrough(tiny):
         remove_sparse_patch(model)
 
 
+def test_sparse_generate_with_mlp(tiny):
+    """M3: MLP delta-cache rides the SAME ctx.cache_state the attention path sets each
+    denoise step, so sparse_generate needs NO change to drive it.
+
+    1) attention-adaptive + mlp_sparse keep=0.5 generates without error (shape ok, nfe>0).
+    2) attention-adaptive + mlp_sparse keep=1.0 is TOKEN-FOR-TOKEN identical to the same
+       attention-adaptive config with mlp_sparse=False. MLP keep=1.0 is exact dense, so
+       adding it must not perturb the attention path at all.
+    """
+    from sparse_port.generate import sparse_generate
+    from sparse_port.config import SparseConfig
+    model, cfg = tiny
+    prompt = torch.randint(0, cfg.vocab_size, (1, 8))
+
+    # 1) runs + shape + nfe
+    out, nfe = sparse_generate(
+        model, prompt,
+        SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9,
+                     mlp_sparse=True, mlp_keep_ratio=0.5),
+        max_new_tokens=16, block_length=8)
+    assert out.shape[1] >= 8 and nfe > 0
+
+    # 2) mlp keep=1.0 exact == attention-only (no mlp)
+    base = SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9)
+    out_attn_only, _ = sparse_generate(model, prompt, base,
+                                       max_new_tokens=16, block_length=8)
+    out_mlp_keepall, _ = sparse_generate(
+        model, prompt,
+        SparseConfig(enabled=True, keep_ratio=-1, dynamic=True, tau=0.9,
+                     mlp_sparse=True, mlp_keep_ratio=1.0),
+        max_new_tokens=16, block_length=8)
+    assert torch.equal(out_attn_only, out_mlp_keepall)
+
+
 def test_mlp_delta_half_keeps_shape_and_runs(tiny):
     """keep=0.5: FILTER caches idx of size I/2; SPARSE matches dense shape but
     is an approximation (differs from dense for a freshly drifted input)."""
