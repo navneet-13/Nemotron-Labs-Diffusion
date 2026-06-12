@@ -16,6 +16,10 @@ class SparseConfig:
     batched: bool = False            # Phase 2: per-sequence selection (batch>1)
     mlp_sparse: bool = False         # enable delta-cache MLP (SwiGLU) column-sparsity
     mlp_keep_ratio: float = 0.5      # fraction of SwiGLU intermediate neurons kept (delta path)
+    reactive_drift: bool = False     # when True and dynamic, use Sparse-dLLM same-step
+                                     # reactive drift gating (drift measured + dense refresh
+                                     # the SAME step); default False = deferred (refresh the
+                                     # NEXT step). Identical adaptive formula in both modes.
 
     @property
     def adaptive(self) -> bool:

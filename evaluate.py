@@ -247,6 +247,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
                 dynamic=args.dynamic, tau=args.tau,
                 base_ratio=_sparse_base_ratio(args), batched=True,
                 mlp_sparse=args.mlp_sparse, mlp_keep_ratio=args.mlp_keep_ratio,
+                reactive_drift=args.reactive_drift,
             )
             out_ids, nfe = sparse_generate(
                 model, batch_ids, sp_cfg, max_new_tokens=n_tok,
@@ -316,6 +317,7 @@ def run_one_task(model, tokenizer, task: Task, args) -> dict:
                 base_ratio=_sparse_base_ratio(args),
                 batched=args.sparse_batch,
                 mlp_sparse=args.mlp_sparse, mlp_keep_ratio=args.mlp_keep_ratio,
+                reactive_drift=args.reactive_drift,
             )
             n = _round_to_block(args.max_new_tokens, args.block_length)
             out_ids, nfe = sparse_generate(
@@ -444,6 +446,10 @@ def main() -> None:
     p.add_argument("--mlp-keep-ratio", type=float, default=0.5,
                    help="Fraction of SwiGLU intermediate neurons kept on SPARSE steps "
                         "(1.0 == exact dense). Needs --mlp-sparse. Sparse only.")
+    p.add_argument("--reactive-drift", action="store_true",
+                   help="Use Sparse-dLLM same-step reactive drift gating (drift measured "
+                        "and dense refresh the SAME step) instead of the default deferred "
+                        "(next-step) refresh. Needs --dynamic. Sparse only.")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--print-every", type=int, default=50, help="Progress every N problems")

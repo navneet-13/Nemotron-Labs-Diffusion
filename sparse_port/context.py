@@ -16,6 +16,11 @@ class SparseContext:
         self.dynamic_ref = [None] * num_layers
         self.last_keep_ratio = [None] * num_layers
         self.force_dense = False
+        # Reactive drift (cfg.reactive_drift): the per-layer EFFECTIVE cache_state that
+        # attention computes same-step (1 filter | 2 sparse), read by the same-layer MLP
+        # so it follows the identical dense/sparse decision attention just made. Overwritten
+        # every denoise step, so no reset is needed; None only before the first forward.
+        self.layer_cache_state = [None] * num_layers
         self.step = 0
         self.block_idx = 0
         # Task 11 (batched padded eval): when batch>1 prompts are LEFT-padded to a

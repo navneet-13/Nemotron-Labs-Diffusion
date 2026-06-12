@@ -55,17 +55,27 @@ def sparse_mlp_forward(self, x):
     down(fresh - stale) over ALL neurons == down(fresh).
     """
     ctx = getattr(self, "_sparse_ctx", None)
-    if ctx is None or not ctx.cfg.enabled or not ctx.cfg.mlp_sparse or ctx.cache_state == 0:
+    if ctx is None or not ctx.cfg.enabled or not ctx.cfg.mlp_sparse:
+        return self._orig_forward(x)
+
+    L = self.layer_idx
+    cfg = ctx.cfg
+    # Reactive mode: follow the SAME-step per-layer dense/sparse decision attention made
+    # (ctx.layer_cache_state[L]) so the MLP filters/sparse-attends in lockstep with its
+    # own attention layer. Deferred mode (and before the first forward sets it): use the
+    # loop-scheduled shared ctx.cache_state -- byte-identical to the original.
+    if cfg.reactive_drift and cfg.dynamic and ctx.layer_cache_state[L] is not None:
+        cache_state = ctx.layer_cache_state[L]
+    else:
+        cache_state = ctx.cache_state
+    if cache_state == 0:
         return self._orig_forward(x)
 
     # Lazy-init the down-proj column norms ([I]) used for importance weighting.
     if getattr(self, "_down_norms", None) is None:
         self._down_norms = torch.linalg.norm(self.down_proj.weight.detach(), dim=0)
 
-    L = self.layer_idx
-    cfg = ctx.cfg
-
-    if ctx.cache_state == 1:  # FILTER: full dense + recache.
+    if cache_state == 1:  # FILTER: full dense + recache.
         gate = self.gate_proj(x)
         up = self.up_proj(x)
         act = self.act_fn(gate) * up                 # [B,T,I]

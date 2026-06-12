@@ -187,10 +187,12 @@ def sparse_generate(
                 cur[transfer_idx] = x0[transfer_idx]
                 x_accum[:, block_slice] = cur
 
-                # Task 6: drift-triggered dense refresh. The SPARSE attention branch
-                # sets ctx.force_dense when this step's drift fell below tau; honour it
-                # by making the next step a FILTER, then clear the flag.
-                if cfg.dynamic and ctx.force_dense:
+                # Task 6 DEFERRED drift-triggered dense refresh. The SPARSE attention
+                # branch sets ctx.force_dense when this step's drift fell below tau;
+                # honour it by making the NEXT step a FILTER, then clear the flag. This
+                # is the deferred mechanism only -- in reactive mode the attention forward
+                # handles the dense refresh SAME-step, so skip the next-step promotion.
+                if cfg.dynamic and not cfg.reactive_drift and ctx.force_dense:
                     force_next_filter = True
                     ctx.force_dense = False
 
