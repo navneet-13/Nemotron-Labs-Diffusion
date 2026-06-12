@@ -16,7 +16,6 @@ class SparseConfig:
     batched: bool = False            # Phase 2: per-sequence selection (batch>1)
     mlp_sparse: bool = False         # enable delta-cache MLP (SwiGLU) column-sparsity
     mlp_keep_ratio: float = 0.5      # fraction of SwiGLU intermediate neurons kept (delta path)
-    mlp_use_delta: bool = True       # freeze dropped neurons via delta cache vs zeroing
 
     @property
     def adaptive(self) -> bool:

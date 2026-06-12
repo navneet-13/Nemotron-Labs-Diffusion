@@ -44,7 +44,8 @@ def apply_sparse_patch(model, cfg):
                 m._orig_forward = m.forward
             m.forward = sparse_mlp_forward.__get__(m, type(m))
             m._sparse_ctx = ctx
-            m.layer_idx = layer_idx
+            if not hasattr(m, "layer_idx"):
+                m.layer_idx = layer_idx
     model._sparse_ctx = ctx
     return ctx
 

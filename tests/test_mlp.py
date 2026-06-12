@@ -1,5 +1,32 @@
 import torch
 from sparse_port.mlp import mlp_neuron_importance, mlp_topk_indices
+from sparse_port.context import SparseContext
+from sparse_port.config import SparseConfig
+
+
+def test_mlp_compact_drops_rows():
+    """B>1: compact() drops masked rows from the per-row MLP caches but leaves the
+    batch-shared neuron index (mlp_idx, no batch dim) untouched."""
+    ctx = SparseContext(SparseConfig(mlp_sparse=True), num_layers=1)
+    ctx.mlp_idx[0] = torch.arange(4)
+    ctx.mlp_stale_act[0] = torch.randn(3, 2, 4)        # [B=3, T=2, k=4]
+    ctx.mlp_out_cache[0] = torch.randn(3, 2, 8)        # [B=3, T=2, H=8]
+    ctx.compact(torch.tensor([True, False, True]))
+    assert ctx.mlp_stale_act[0].shape[0] == 2          # row 1 dropped
+    assert ctx.mlp_out_cache[0].shape[0] == 2
+    assert torch.equal(ctx.mlp_idx[0], torch.arange(4))  # shared neuron set unchanged
+
+
+def test_mlp_reset_block_clears_caches():
+    """reset_block() clears all three MLP delta caches back to [None]."""
+    ctx = SparseContext(SparseConfig(mlp_sparse=True), num_layers=1)
+    ctx.mlp_idx[0] = torch.arange(4)
+    ctx.mlp_stale_act[0] = torch.randn(3, 2, 4)
+    ctx.mlp_out_cache[0] = torch.randn(3, 2, 8)
+    ctx.reset_block()
+    assert ctx.mlp_idx == [None]
+    assert ctx.mlp_stale_act == [None]
+    assert ctx.mlp_out_cache == [None]
 
 
 def test_importance_weights_by_down_norm():

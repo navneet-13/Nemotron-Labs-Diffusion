@@ -7,9 +7,15 @@ def mlp_neuron_importance(act, down_norms):
     """Per-neuron importance = mean over (batch,tokens) of |act| * down-proj column norm.
 
     act: [B,T,I]; down_norms: [I]; returns [I].
+
+    Batched note: the mean over (batch,tokens) makes this a single batch-shared
+    consensus neuron ranking. In batched mode `mlp_idx` is therefore ONE shared
+    neuron set for the whole batch, whereas the per-row `out_cache`/`stale_act`
+    freeze each row independently — so the delta math stays correct per-row; only
+    *which* neurons are approximated is a batch-shared choice.
     """
-    change = act.abs()
-    importance = (change * down_norms.view(1, 1, -1)).mean(dim=(0, 1))   # [I]
+    abs_act = act.abs()
+    importance = (abs_act * down_norms.view(1, 1, -1)).mean(dim=(0, 1))   # [I]
     return importance
 
 

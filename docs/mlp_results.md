@@ -26,11 +26,17 @@ threshold=0.9, max_new_tokens=512, bf16, 1× RTX A5000.
 | + MLP delta **keep 0.7** | 89.50% | 150.4 | 1.61 |
 | + MLP delta **keep 0.5** | **91.50%** | 146.6 | 1.54 |
 
-**Verdict:** delta-cache MLP at keep 0.5 is **accuracy-neutral on GSM8K** (91.50%, identical
-to dense) despite the flat MLP. The keep=1.0 control (92.50%) ≈ attention-only adaptive up
-to bf16 noise, confirming the integration doesn't perturb the rest of the model. The
-non-monotonic 0.7 (89.50%) sits within n=200 bf16/sampling noise (the runs differ by 1–3 pts
-across keep ratios with no clear trend, consistent with borderline-problem chaos).
+**Verdict:** delta-cache MLP holds GSM8K accuracy **within n=200 sampling noise of dense**
+despite the flat MLP — every config lands in the 90.5–92.5% band (dense 91.5, attn-only 90.5,
+keep 1.0 → 92.5, keep 0.7 → 89.5, keep 0.5 → 91.5) with **no monotonic trend** in the keep
+ratio. The keep-ratio sweep (0.5→91.5, 0.7→89.5, 1.0→92.5) moves non-monotonically within
+~3 pts, so the takeaway is *not* that keep 0.5 is exactly lossless — keep 0.5 coincidentally
+matching dense at 91.5% is one draw inside that noise band, not a reproducible equality. The
+honest claim is: delta-cache MLP holds accuracy to within sampling noise on GSM8K. The
+keep=1.0 control (92.50%) ≈ attention-only adaptive up to bf16 noise, confirming the
+integration doesn't perturb the rest of the model. The non-monotonic 0.7 (89.50%) sits within
+that same n=200 bf16/sampling noise (the runs differ by 1–3 pts across keep ratios with no
+clear trend, consistent with borderline-problem chaos).
 
 ## FLOPs — measured (`docs/flop_analysis_mlp.md`, `scripts/flop_analysis.py --mlp-analysis`)
 Per-layer FLOP shares at the measured avg context (kv_len≈162–205): MLP ≈ **80%**,
@@ -63,7 +69,8 @@ raise %SPARSE and the realized MLP saving, at some accuracy risk.
   differently and can flip borderline problems (chaos, not a defect).
 
 ## Bottom line
-Delta-cache MLP column-sparsity ports cleanly to Nemotron and is **accuracy-neutral at keep
-0.5 on GSM8K** while cutting ~21% of total-model matmul FLOPs — ~150× the attention-only
-result at these context lengths, and the first FLOP-significant win of the port. Turning that
-FLOP reduction into latency requires a fused sparse-MLP kernel (future work).
+Delta-cache MLP column-sparsity ports cleanly to Nemotron and **holds GSM8K accuracy to
+within n=200 sampling noise of dense** (90.5–92.5% across keep ratios, no monotonic trend)
+while cutting ~21% of total-model matmul FLOPs — ~150× the attention-only result at these
+context lengths, and the first FLOP-significant win of the port. Turning that FLOP reduction
+into latency requires a fused sparse-MLP kernel (future work).
