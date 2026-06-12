@@ -108,6 +108,15 @@ class Accum:
         # from the denoise ratio (one-time / shared), tracked for transparency.
         self.mlp_ctx_tokens = 0
         self.mlp_ctx_calls = 0
+        # --- adaptive-MLP extras (all-layer, not just layer 0) ---------------------
+        # For adaptive MLP the kept-neuron count k varies per step (it follows
+        # attention's per-step ratio), and in reactive mode each layer decides its own
+        # FILTER/SPARSE state. We accumulate over ALL layer calls so %SPARSE and the
+        # effective keep fraction reflect every layer, not just layer 0.
+        self.mlp_sparse_calls = 0       # cs==2 with a valid cached idx (real delta path)
+        self.mlp_filter_calls = 0       # cs==1 (full dense rebuild)
+        self.mlp_dense_calls = 0        # cs==2 but no idx yet (dense fallback)
+        self.mlp_sparse_keep_sum = 0    # sum of kept-neuron count k over SPARSE calls
 
     def avg_prefix(self):
         return self.prefix_sum / max(self.denoise_calls, 1)
@@ -135,6 +144,21 @@ class Accum:
     def mlp_pct_sparse(self):
         denom = self.mlp_total_denoise_steps()
         return 100.0 * self.mlp_sparse_steps / max(denom, 1)
+
+    # --- adaptive-MLP all-layer accessors ---
+    def mlp_total_denoise_calls(self):
+        return self.mlp_sparse_calls + self.mlp_filter_calls + self.mlp_dense_calls
+
+    def mlp_pct_sparse_calls(self):
+        denom = self.mlp_total_denoise_calls()
+        return 100.0 * self.mlp_sparse_calls / max(denom, 1)
+
+    def avg_mlp_keep_frac(self):
+        """Average kept-neuron fraction k/I over all SPARSE delta-path calls (the
+        effective MLP keep ratio, since the adaptive ratio varies per step)."""
+        if self.mlp_sparse_calls == 0:
+            return float("nan")
+        return (self.mlp_sparse_keep_sum / self.mlp_sparse_calls) / INTERMEDIATE
 
 
 def install_instrumentation():
@@ -216,8 +240,21 @@ def install_instrumentation():
         if acc is not None:
             try:
                 ctx = getattr(self, "_sparse_ctx", None)
-                cs = ctx.cache_state if ctx is not None else 0
+                L = self.layer_idx
                 enabled = (ctx is not None and ctx.cfg.enabled and ctx.cfg.mlp_sparse)
+                # Resolve the EFFECTIVE per-layer cache_state EXACTLY as sparse_mlp_forward
+                # does: in reactive mode (cfg.reactive_drift & dynamic, on a denoise step)
+                # each layer follows its own ctx.layer_cache_state[L]; otherwise the
+                # loop-scheduled shared ctx.cache_state. This is what makes the reactive
+                # measurement correct (layers diverge), and is byte-identical to the old
+                # path for the deferred configs (falls through to ctx.cache_state).
+                if ctx is None:
+                    cs = 0
+                elif (ctx.cfg.reactive_drift and ctx.cfg.dynamic
+                      and ctx.cache_state != 0 and ctx.layer_cache_state[L] is not None):
+                    cs = ctx.layer_cache_state[L]
+                else:
+                    cs = ctx.cache_state
                 tokens = x.shape[0] * x.shape[1]
                 I = INTERMEDIATE
                 if not enabled or cs == 0:
@@ -229,14 +266,20 @@ def install_instrumentation():
                 elif cs == 1:        # FILTER: full dense 3-projection MLP + recache.
                     acc.mlp_realized += tokens * I
                     acc.mlp_dense += tokens * I
-                    if self.layer_idx == 0:
+                    acc.mlp_filter_calls += 1
+                    if L == 0:
                         acc.mlp_filter_steps += 1
                 else:                # cs == 2: SPARSE delta path (kept neurons only).
-                    idx = ctx.mlp_idx[self.layer_idx]
+                    idx = ctx.mlp_idx[L]
                     k = idx.shape[0] if idx is not None else I   # no filter yet -> dense
                     acc.mlp_realized += tokens * k
                     acc.mlp_dense += tokens * I
-                    if self.layer_idx == 0:
+                    if idx is not None:
+                        acc.mlp_sparse_calls += 1
+                        acc.mlp_sparse_keep_sum += k
+                    else:
+                        acc.mlp_dense_calls += 1
+                    if L == 0:
                         if idx is not None:
                             acc.mlp_sparse_steps += 1
                         else:
@@ -279,6 +322,31 @@ def build_mlp_configs():
         "adaptive":         adaptive(),
         "adaptive+mlp0.5":  adaptive(mlp_sparse=True, mlp_keep_ratio=0.5),
         "adaptive+mlp0.7":  adaptive(mlp_sparse=True, mlp_keep_ratio=0.7),
+    }
+
+
+def build_adaptive_mlp_configs():
+    """Configs for the FINAL adaptive-MLP analysis (matches the accuracy runs).
+
+    Attention is adaptive column-sparsity (keep_ratio=-1, dynamic, base_ratio=0.5);
+    the MLP FOLLOWS attention's per-step adaptive keep_ratio (mlp_sparse=True, NO fixed
+    mlp_keep_ratio -- it reads ctx.last_keep_ratio per step). Two drift methods:
+      * deferred (reactive_drift=False, default)  -> matches the 91.0% accuracy run.
+      * reactive (reactive_drift=True)            -> matches the 91.5% accuracy run.
+    `dense` is the no-pruning baseline used only to read the avg dense-equivalent kv_len.
+    """
+    from sparse_port.config import SparseConfig
+
+    def adaptive(**kw):
+        base = dict(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9,
+                    base_ratio=0.5, fixed_update=8, per_head=True, pool_kernel_size=3)
+        base.update(kw)
+        return SparseConfig(**base)
+
+    return {
+        "dense":             SparseConfig(enabled=False),
+        "deferred-adaptive": adaptive(mlp_sparse=True, reactive_drift=False),
+        "reactive-adaptive": adaptive(mlp_sparse=True, reactive_drift=True),
     }
 
 
@@ -380,6 +448,133 @@ def mlp_main(args, model, tokenizer, questions, set_accum):
               f"%SPARSE={s['mlp_pct_sparse']:.1f}  (S/F/D={S}/{Fi}/{D})  "
               f"MLP-only-total={fmt_pct(s['mlp_total_red'])}  "
               f"combined-total={fmt_pct(s['combined_total_red'])}")
+
+
+def adaptive_mlp_main(args, model, tokenizer, questions, set_accum):
+    """FINAL adaptive-MLP FLOP analysis: the MLP follows attention's per-step adaptive
+    keep_ratio (no fixed mlp_keep_ratio). Measures realized MLP-matmul reduction,
+    realized attention-term reduction, and the combined total-model FLOP reduction for
+    the deferred and reactive drift methods (matching the accuracy runs)."""
+    configs = build_adaptive_mlp_configs()
+    results = {}
+    for name, cfg in configs.items():
+        print(f"[run] {name} ({len(questions)} problems) ...", flush=True)
+        results[name] = run_config(model, tokenizer, questions, cfg, set_accum, args)
+
+    # Measured avg dense-equivalent kv_len (per query token) from the dense run.
+    dense_acc = results["dense"]
+    avg_kv = (dense_acc.q_kv_dense / max(dense_acc.denoise_calls, 1)) / args.block_length
+
+    split = flop_split(avg_kv)
+    attn_share = split["attn_kv_frac"]
+    mlp_share = split["mlp_frac"]
+    qkv_out_share = split["qkv_out_frac"]
+
+    summary = {}
+    for name in ("deferred-adaptive", "reactive-adaptive"):
+        a = results[name]
+        attn_realized = a.realized_ratio()                 # attention runs adaptive here
+        attn_total_red = attn_share * (1.0 - attn_realized)
+        mlp_realized = a.mlp_realized_ratio()
+        mlp_total_red = mlp_share * (1.0 - mlp_realized)
+        combined = attn_total_red + mlp_total_red
+        summary[name] = dict(
+            avg_keep_frac=a.avg_mlp_keep_frac(),
+            attn_realized=attn_realized,
+            attn_reduction=1.0 - attn_realized,
+            attn_total_red=attn_total_red,
+            mlp_realized=mlp_realized,
+            mlp_reduction=1.0 - mlp_realized,
+            mlp_total_red=mlp_total_red,
+            mlp_pct_sparse=a.mlp_pct_sparse_calls(),
+            mlp_calls=(a.mlp_sparse_calls, a.mlp_filter_calls, a.mlp_dense_calls),
+            combined_total_red=combined,
+        )
+
+    md = render_adaptive_mlp_markdown(args, avg_kv, split, attn_share, mlp_share,
+                                      qkv_out_share, summary)
+    with open(args.adaptive_mlp_out, "w") as fh:
+        fh.write(md)
+    print(f"[done] wrote {args.adaptive_mlp_out}", flush=True)
+
+    # Console summary.
+    print("\n=== FINAL adaptive-MLP FLOP analysis (avg kv_len = %.1f) ===" % avg_kv)
+    print(f"  shares: attn-kv={fmt_pct(attn_share)}  QKV+out={fmt_pct(qkv_out_share)}  "
+          f"MLP={fmt_pct(mlp_share)}")
+    for name, s in summary.items():
+        S, Fi, D = s["mlp_calls"]
+        print(f"  {name}: avg-keep-frac={s['avg_keep_frac']:.4f}  "
+              f"%SPARSE={s['mlp_pct_sparse']:.1f}  (S/F/D calls={S}/{Fi}/{D})")
+        print(f"      MLP: realized={s['mlp_realized']:.4f}  reduction={fmt_pct(s['mlp_reduction'])}  "
+              f"(total-model {fmt_pct(s['mlp_total_red'])})")
+        print(f"      attn: realized={s['attn_realized']:.4f}  reduction={fmt_pct(s['attn_reduction'])}  "
+              f"(total-model {fmt_pct(s['attn_total_red'])})")
+        print(f"      COMBINED total-model FLOP reduction = {fmt_pct(s['combined_total_red'])}")
+
+
+def render_adaptive_mlp_markdown(args, avg_kv, split, attn_share, mlp_share,
+                                 qkv_out_share, summary):
+    L = []
+    L.append("# Adaptive-MLP (follows attention's per-step ratio): measured FLOP reduction\n")
+    L.append(f"_Model: Nemotron-Labs-Diffusion-8B (hidden={HIDDEN}, layers={LAYERS}, "
+             f"n_q_heads={N_Q_HEADS}, n_kv_heads={N_KV_HEADS}, head_dim={HEAD_DIM}, "
+             f"intermediate={INTERMEDIATE}). GQA, SwiGLU MLP._\n")
+    L.append(f"_Measured on {args.limit} GSM8K problems, block_length={args.block_length}, "
+             f"max_new_tokens={args.max_new_tokens}, threshold={args.threshold}, tau={0.9}. "
+             f"Attention is adaptive column-sparsity (keep_ratio=-1, dynamic, base_ratio=0.5); "
+             f"the MLP delta-cache FOLLOWS attention's per-step adaptive keep_ratio (no fixed "
+             f"mlp_keep_ratio)._\n")
+    L.append("FLOP counts are **matmul-only** (2x multiply-add convention). The realized "
+             "kept-neuron count `k` is read directly from `ctx.mlp_idx[layer]` at each SPARSE "
+             "step, so it reflects the ACTUAL per-step adaptive ratio the MLP used.\n")
+
+    L.append("## Configs\n")
+    L.append("- **deferred-adaptive** (`reactive_drift=False`) — matches the 91.0% accuracy run.\n")
+    L.append("- **reactive-adaptive** (`reactive_drift=True`) — matches the 91.5% accuracy run.\n")
+
+    L.append("## Per-layer FLOP shares at the measured avg kv_len\n")
+    L.append(f"At avg kv_len **{avg_kv:.0f}** (GSM8K, over denoise calls):\n")
+    L.append("| component | share of per-layer FLOPs |")
+    L.append("|---|---:|")
+    L.append(f"| attn kv-dependent term (QK^T + Attn.V) | {fmt_pct(attn_share)} |")
+    L.append(f"| QKV proj + out proj | {fmt_pct(qkv_out_share)} |")
+    L.append(f"| **MLP (SwiGLU gate+up+down)** | **{fmt_pct(mlp_share)}** |")
+    L.append("")
+
+    L.append("## Realized reduction (deferred vs reactive adaptive-MLP)\n")
+    L.append("| config | avg MLP keep frac | %SPARSE (MLP) | realized MLP reduction | realized attn reduction | total-model FLOP reduction |")
+    L.append("|---|---:|---:|---:|---:|---:|")
+    for name in ("deferred-adaptive", "reactive-adaptive"):
+        s = summary[name]
+        L.append(f"| {name} | {s['avg_keep_frac']:.4f} | {s['mlp_pct_sparse']:.1f}% | "
+                 f"{fmt_pct(s['mlp_reduction'])} | {fmt_pct(s['attn_reduction'])} | "
+                 f"**{fmt_pct(s['combined_total_red'])}** |")
+    L.append("")
+    L.append("`total-model = attn_share*(1 - attn_realized) + mlp_share*(1 - mlp_realized)` at the "
+             "measured avg kv_len. `%SPARSE` and `avg MLP keep frac` are over ALL denoise MLP layer "
+             "calls (every layer, not just layer 0) — important because in reactive mode layers "
+             "make independent FILTER/SPARSE decisions. `avg MLP keep frac` is the mean kept-neuron "
+             "fraction `k/I` over SPARSE delta-path calls (the effective MLP keep ratio).\n")
+
+    L.append("## Per-config detail\n")
+    L.append("| config | realized MLP ratio | MLP total-model | realized attn ratio | attn total-model | S/F/D MLP calls |")
+    L.append("|---|---:|---:|---:|---:|---:|")
+    for name in ("deferred-adaptive", "reactive-adaptive"):
+        s = summary[name]
+        S, Fi, D = s["mlp_calls"]
+        L.append(f"| {name} | {s['mlp_realized']:.4f} | {fmt_pct(s['mlp_total_red'])} | "
+                 f"{s['attn_realized']:.4f} | {fmt_pct(s['attn_total_red'])} | {S}/{Fi}/{D} |")
+    L.append("")
+
+    L.append("## Caveats\n")
+    L.append("- **Matmul-only:** counts gate/up/down (and attention QK^T/Attn.V/QKV/out) matmuls "
+             "only. The delta path's cached-output add and the FILTER step's top-k selection are "
+             "uncounted; no weight-memory / weight-I/O savings (all MLP weights still loaded).\n")
+    L.append("- **FILTER dilution:** only SPARSE steps skip neurons; FILTER steps run the full "
+             "dense MLP, so realized MLP reduction < (1 - avg_keep_frac).\n")
+    L.append("- **Denoise-phase only:** prefill and post-block KV/MLP refresh (cache_state 0) run "
+             "dense and are excluded from the ratio (one-time / shared).\n")
+    return "\n".join(L)
 
 
 def render_mlp_markdown(args, avg_kv, split, attn_realized, attn_total_red,
@@ -497,6 +692,10 @@ def main():
     p.add_argument("--mlp-analysis", action="store_true",
                    help="Run the delta-cache MLP FLOP analysis (writes --mlp-out).")
     p.add_argument("--mlp-out", default="docs/flop_analysis_mlp.md")
+    p.add_argument("--adaptive-mlp-analysis", action="store_true",
+                   help="Run the FINAL adaptive-MLP FLOP analysis (MLP follows attention's "
+                        "per-step ratio; deferred vs reactive). Writes --adaptive-mlp-out.")
+    p.add_argument("--adaptive-mlp-out", default="docs/flop_analysis_adaptive.md")
     args = p.parse_args()
 
     import torch
@@ -507,6 +706,10 @@ def main():
 
     set_accum = install_instrumentation()
     questions = load_gsm8k(args.limit)
+
+    if args.adaptive_mlp_analysis:
+        adaptive_mlp_main(args, model, tokenizer, questions, set_accum)
+        return
 
     if args.mlp_analysis:
         mlp_main(args, model, tokenizer, questions, set_accum)
