@@ -29,6 +29,12 @@ class SparseContext:
         # in which the attention forward keeps its exact original behavior.
         self.key_pad_mask = None
         self.sparse_pad = [None] * num_layers
+        # MLP delta-cache (M2): per-layer kept-neuron indices, stale activations at
+        # the kept neurons (filter-time), and the full dense MLP output cached at
+        # filter-time. SPARSE steps return out_cache + delta over kept neurons only.
+        self.mlp_idx = [None] * num_layers
+        self.mlp_stale_act = [None] * num_layers
+        self.mlp_out_cache = [None] * num_layers
 
     def reset_block(self):
         self.sparse_cache.reset()
@@ -38,6 +44,11 @@ class SparseContext:
         # the "fall back to base_ratio on the first filter" comment in attention.py).
         self.last_keep_ratio = [None] * len(self.last_keep_ratio)
         self.sparse_pad = [None] * len(self.sparse_pad)
+        # MLP caches are block-local (out/stale_act shapes assume constant block_len);
+        # clear so the next block's first FILTER re-establishes them.
+        self.mlp_idx = [None] * len(self.mlp_idx)
+        self.mlp_stale_act = [None] * len(self.mlp_stale_act)
+        self.mlp_out_cache = [None] * len(self.mlp_out_cache)
 
     def compact(self, keep_mask):
         """Drop finished batch rows from all per-sequence sparse state, in lockstep.
@@ -60,3 +71,7 @@ class SparseContext:
         self.dynamic_ref = [compact_rows(r, keep_mask) for r in self.dynamic_ref]
         self.sparse_pad = [compact_rows(r, keep_mask) for r in self.sparse_pad]
         self.key_pad_mask = compact_rows(self.key_pad_mask, keep_mask)
+        # MLP stale_act [B,T,k] and out_cache [B,T,H] are per-row; mlp_idx [k] has no
+        # row dim (shared across the batch) so it is left untouched.
+        self.mlp_stale_act = [compact_rows(r, keep_mask) for r in self.mlp_stale_act]
+        self.mlp_out_cache = [compact_rows(r, keep_mask) for r in self.mlp_out_cache]

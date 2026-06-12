@@ -1,8 +1,6 @@
-"""Delta-cache MLP column-sparsity: pure selection functions.
-
-(The bound `sparse_mlp_forward` and patch wiring are added in Task M2.)
-"""
+"""Delta-cache MLP column-sparsity: pure selection functions + bound forward."""
 import torch
+import torch.nn.functional as F
 
 
 def mlp_neuron_importance(act, down_norms):
@@ -27,3 +25,50 @@ def mlp_topk_indices(act, down_norms, keep_ratio):
     imp = mlp_neuron_importance(act, down_norms)
     idx = torch.topk(imp, k=k, dim=-1).indices
     return idx.sort().values
+
+
+def sparse_mlp_forward(self, x):
+    """Delta-cache SwiGLU MLP forward, bound onto each Ministral3MLP by the patch.
+
+    Mirrors Sparse-dLLM `Fast_dLLM_QwenMLP.sparse_static_forward`:
+      - cache_state 0 (DENSE) / disabled  -> exact original forward (parity).
+      - cache_state 1 (FILTER) -> full dense `down(act_fn(gate(x))*up(x))`; pick top-k
+        kept neurons; cache idx / stale_act[idx] / full out. Return the full out.
+      - cache_state 2 (SPARSE) -> recompute kept neurons only, add the delta of their
+        change since filter-time onto the cached full out. Dropped neurons stay frozen.
+    At mlp_keep_ratio=1.0 this is EXACTLY dense: out_cache + down(fresh - stale) over
+    ALL neurons == down(fresh).
+    """
+    ctx = getattr(self, "_sparse_ctx", None)
+    if ctx is None or not ctx.cfg.enabled or not ctx.cfg.mlp_sparse or ctx.cache_state == 0:
+        return self._orig_forward(x)
+
+    # Lazy-init the down-proj column norms ([I]) used for importance weighting.
+    if getattr(self, "_down_norms", None) is None:
+        self._down_norms = torch.linalg.norm(self.down_proj.weight.detach(), dim=0)
+
+    L = self.layer_idx
+    cfg = ctx.cfg
+
+    if ctx.cache_state == 1:  # FILTER: full dense + recache.
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        act = self.act_fn(gate) * up                 # [B,T,I]
+        out_full = self.down_proj(act)               # [B,T,H]
+        idx = mlp_topk_indices(act, self._down_norms, cfg.mlp_keep_ratio)
+        ctx.mlp_idx[L] = idx
+        ctx.mlp_stale_act[L] = act[..., idx].detach()
+        ctx.mlp_out_cache[L] = out_full.detach()
+        return out_full
+
+    # cache_state == 2: SPARSE delta path.
+    idx = ctx.mlp_idx[L]
+    if idx is None:                                  # no FILTER ran yet -> dense fallback.
+        return self._orig_forward(x)
+    Wg = self.gate_proj.weight[idx]                  # [k,H]
+    Wu = self.up_proj.weight[idx]                    # [k,H]
+    act_s = self.act_fn(F.linear(x, Wg)) * F.linear(x, Wu)   # [B,T,k]
+    delta_act = act_s - ctx.mlp_stale_act[L]         # [B,T,k]
+    Wd = self.down_proj.weight[:, idx]               # [H,k]
+    delta = F.linear(delta_act, Wd)                  # [B,T,H]
+    return ctx.mlp_out_cache[L] + delta
