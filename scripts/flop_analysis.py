@@ -424,6 +424,40 @@ def run_config(model, tokenizer, questions, cfg, set_accum, args):
     return acc
 
 
+def run_config_batched(model, tokenizer, questions, cfg, set_accum, args):
+    """Batched FLOP run: left-pad `args.batch_size` questions per forward and call
+    sparse_generate with an attention_mask (mirrors evaluate.py batched path). cfg must
+    have batched=True. Accumulates into one Accum across all chunks."""
+    import torch
+    from sparse_port.generate import sparse_generate
+    from evaluate import left_pad
+    acc = Accum()
+    set_accum(acc)
+    n_tok = max(args.block_length, (args.max_new_tokens // args.block_length) * args.block_length)
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    t0 = time.time()
+    for start in range(0, len(questions), args.batch_size):
+        chunk = questions[start:start + args.batch_size]
+        seqs = []
+        for q in chunk:
+            messages = [{"role": "user", "content": q}]
+            prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            seqs.append(tokenizer(prompt, return_tensors="pt").input_ids[0])
+        batch_ids, attn_mask = left_pad(seqs, pad_id)
+        batch_ids = batch_ids.to(model.device)
+        attn_mask = attn_mask.to(model.device)
+        with torch.no_grad():
+            sparse_generate(
+                model, batch_ids, cfg,
+                max_new_tokens=n_tok, block_length=args.block_length,
+                threshold=args.threshold, eos_token_id=tokenizer.eos_token_id,
+                attention_mask=attn_mask,
+            )
+    set_accum(None)
+    acc.elapsed = time.time() - t0
+    return acc
+
+
 def fmt_pct(x):
     return f"{100.0 * x:.2f}%"
 

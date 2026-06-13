@@ -7,7 +7,7 @@ MODEL_ID = "nvidia/Nemotron-Labs-Diffusion-8B"
 def load_model(model_id: str = MODEL_ID, device: str = "cuda", dtype=torch.bfloat16):
     from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    model = AutoModel.from_pretrained(model_id, trust_remote_code=True).to(device).to(dtype)
+    model = AutoModel.from_pretrained(model_id, trust_remote_code=True, torch_dtype=dtype).to(device)
     model.eval()
     return model, tok
 
