@@ -15,6 +15,12 @@ class SparseContext:
         #                          the generate loop turns the next step into a FILTER.
         self.dynamic_ref = [None] * num_layers
         self.last_keep_ratio = [None] * num_layers
+        # Batched drift divergence (measurement): per-layer per-row keep ratio [B]
+        # and force-dense vote [B] from the batched drift branch, BEFORE the
+        # kr.max()/force.any() collapse. Pure instrumentation; never read by the
+        # sparse forward. None outside batched-dynamic mode.
+        self.last_kr_vec = [None] * num_layers
+        self.last_force_vec = [None] * num_layers
         self.force_dense = False
         # Reactive drift (cfg.reactive_drift): the per-layer EFFECTIVE cache_state that
         # attention computes same-step (1 filter | 2 sparse), read by the same-layer MLP
@@ -48,6 +54,8 @@ class SparseContext:
         # genuinely falls back to base_ratio (Sparse-dLLM per-block-fresh intent; matches
         # the "fall back to base_ratio on the first filter" comment in attention.py).
         self.last_keep_ratio = [None] * len(self.last_keep_ratio)
+        self.last_kr_vec = [None] * len(self.last_kr_vec)
+        self.last_force_vec = [None] * len(self.last_force_vec)
         self.sparse_pad = [None] * len(self.sparse_pad)
         # MLP caches are block-local (out/stale_act shapes assume constant block_len);
         # clear so the next block's first FILTER re-establishes them.
@@ -75,6 +83,8 @@ class SparseContext:
         self.sparse_cache.compact(keep_mask)
         self.dynamic_ref = [compact_rows(r, keep_mask) for r in self.dynamic_ref]
         self.sparse_pad = [compact_rows(r, keep_mask) for r in self.sparse_pad]
+        self.last_kr_vec = [compact_rows(r, keep_mask) for r in self.last_kr_vec]
+        self.last_force_vec = [compact_rows(r, keep_mask) for r in self.last_force_vec]
         self.key_pad_mask = compact_rows(self.key_pad_mask, keep_mask)
         # MLP stale_act [B,T,k] and out_cache [B,T,H] are per-row; mlp_idx [k] has no
         # row dim (shared across the batch) so it is left untouched.

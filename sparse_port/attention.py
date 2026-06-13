@@ -143,6 +143,8 @@ def _reactive_drift_step(self, ctx, cfg, hidden_states, position_embeddings, cac
         kr_t, force = adaptive.adaptive_keep_ratio_batched(sims, cfg.tau, cfg.base_ratio)
         should_force_dense = bool(force.any())
         kr = float(kr_t.max())
+        ctx.last_kr_vec[L] = kr_t.detach()
+        ctx.last_force_vec[L] = force.detach()
     else:
         sim = adaptive.cosine_drift(ctx.dynamic_ref[L], current)
         kr, should_force_dense = adaptive.adaptive_keep_ratio(sim, cfg.tau, cfg.base_ratio)
@@ -322,6 +324,8 @@ def sparse_attention_forward(
         # no row is under-served (the alternative, ragged per-row keep_num, would
         # need padding). This is a deliberate, documented determinism choice.
         ctx.last_keep_ratio[self.layer_idx] = float(kr.max())
+        ctx.last_kr_vec[self.layer_idx] = kr.detach()
+        ctx.last_force_vec[self.layer_idx] = force.detach()
     elif cfg.dynamic and ctx.dynamic_ref[self.layer_idx] is not None:
         current = _drift_metric(cfg, hidden_states, value_states)
         sim = adaptive.cosine_drift(ctx.dynamic_ref[self.layer_idx], current)

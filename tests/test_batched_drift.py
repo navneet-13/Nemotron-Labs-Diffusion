@@ -63,3 +63,30 @@ def test_batched_dynamic_filter_then_sparse_runs(tiny, monkeypatch):
     assert out is not None
     # The batched drift fn was called at least once on a SPARSE step.
     assert calls["n"] >= 1
+
+
+def test_drift_vectors_reset_block_clears():
+    """reset_block() clears the per-row drift vectors back to [None]."""
+    import torch
+    from sparse_port.context import SparseContext
+    from sparse_port.config import SparseConfig
+    ctx = SparseContext(SparseConfig(dynamic=True, batched=True), num_layers=2)
+    ctx.last_kr_vec[0] = torch.tensor([0.5, 0.7])
+    ctx.last_force_vec[0] = torch.tensor([True, False])
+    ctx.reset_block()
+    assert ctx.last_kr_vec == [None, None]
+    assert ctx.last_force_vec == [None, None]
+
+
+def test_drift_vectors_compact_drops_rows():
+    """compact() drops masked rows from the per-row drift vectors (they HAVE a batch dim,
+    unlike scalar last_keep_ratio)."""
+    import torch
+    from sparse_port.context import SparseContext
+    from sparse_port.config import SparseConfig
+    ctx = SparseContext(SparseConfig(dynamic=True, batched=True), num_layers=1)
+    ctx.last_kr_vec[0] = torch.tensor([0.5, 0.9, 0.3])      # [B=3]
+    ctx.last_force_vec[0] = torch.tensor([False, True, False])
+    ctx.compact(torch.tensor([True, False, True]))
+    assert torch.equal(ctx.last_kr_vec[0], torch.tensor([0.5, 0.3]))
+    assert torch.equal(ctx.last_force_vec[0], torch.tensor([False, False]))
