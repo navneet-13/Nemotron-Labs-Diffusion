@@ -35,10 +35,21 @@ As B grows, the probability that *some* row drifts each step rises → more forc
 **%SPARSE drops** → realized FLOP saving decays for *both* attention and MLP (they ride the
 shared `ctx.cache_state`). This is a max-style coupling, not union growth.
 
-A hypothesized **second-order** driver: the rectangular attention gather needs a single
-scalar `keep_num`, but the adaptive ratio `kr_t` is per-row `[B]`. It must reduce to one
-value (suspected: max), so a high-drift row would pull `keep_num` up for every row. To be
-confirmed during measurement.
+A **second-order** driver, now **confirmed in code** (`attention.py:324`): the rectangular
+attention gather needs a single scalar `keep_num`, but the adaptive ratio is per-row
+`kr [B]`. It reduces via **`kr.max()`** ("keep the most columns any row asks for, so no row
+is under-served"), so a single dense-wanting row pulls `keep_num` toward dense for *every*
+row. Both erosion reductions are therefore `max`-style: `force.any()` (OR over rows) and
+`kr.max()`.
+
+### Key insight: the drift is already per-sequence; only the collapse hurts
+
+`cosine_drift_batched → sims[B]`, `adaptive_keep_ratio_batched → kr[B], force[B]`: every row
+already computes its own sim, keep ratio, and force-dense flag. The erosion comes entirely
+from collapsing them back to a batch scalar (`force.any()`, `kr.max()`) — forced by the
+single shared `ctx.cache_state` and the rectangular gather. The design question is therefore
+not "per-seq vs batch drift" but "can we *honor* the per-seq decisions instead of taking the
+max?" — and that answer differs between attention and MLP (see Future directions).
 
 ## What we measure
 
@@ -51,9 +62,15 @@ equal length (worst case / upper bound on divergence):
 | **Realized attn / MLP / total FLOP reduction** vs dense | flop_analysis | ~32 | The actual erosion |
 | **avg `keep_num`** (attn kept cols) + **avg effective MLP keep** | flop_analysis | ~32 | Detects whether the rectangular `keep_num` reduction inflates with B (2nd-order source) |
 | **Accuracy** | `evaluate.py --sparse-batch --batch-size B` | 250 | Confirms per-row-attn + shared-consensus-MLP holds quality at B>1 |
+| **Per-seq drift divergence** | flop_analysis instrumentation | ~32 | Per denoise step: how many of B rows fall below `tau` (force-dense votes) and the per-row `kr` spread (`kr.max() − kr.mean()`). Sizes the `force.any()` over-refresh tax and the `kr.max()` inflation tax directly |
 
-Structural metrics (%SPARSE, FLOP, keep_num) stabilize fast, so ~32 problems suffices;
-accuracy uses 250 to be directly comparable to the existing batch=1 250-sample runs.
+Structural metrics (%SPARSE, FLOP, keep_num, divergence) stabilize fast, so ~32 problems
+suffices; accuracy uses 250 to be directly comparable to the existing batch=1 250-sample runs.
+
+The divergence histogram is the number that decides whether per-row attention is worth
+building: if rows almost always agree (few split steps, small `kr` spread), the union tax is
+small and the current consensus design is fine; if they diverge often, attention-varlen +
+per-row force-dense is where the wins are (see Future directions).
 
 ## Fixed config (identical to the batch=1 best-config runs)
 
@@ -90,3 +107,37 @@ is attributable to batch scaling alone.
 - A fused sparse-MLP kernel / wall-clock work.
 
 These are deferred until the erosion curve tells us how big the problem actually is.
+
+## Future directions (candidate fix space — NOT implemented this phase)
+
+The fix space is shaped by a fundamental asymmetry between the two sparse modules. The
+measurement above (especially the divergence histogram) tells us how big each prize is
+before we build anything.
+
+**MLP — cannot honor per-row divergence cheaply; consensus is correct.** MLP sparsity is
+over *neurons*, and the gate/up/down weights are *shared across the batch*. A single `W[idx]`
+GEMM computes the same neuron set for all rows. Honoring per-row neuron sets means either the
+**union** (FLOP → dense) or **per-row GEMVs** (loses the batched GEMM → far slower on GPU).
+So divergence forces consensus; the delta-cache makes that safe (a row whose wanted neuron is
+outside the consensus eats only that neuron's *drift* since the last filter, bounded by the
+refresh cadence). No cheap unlock exists — the constraint is the shared weight.
+
+**Attention — can honor per-row divergence; the union/`max` collapse is an implementation
+artifact, not a constraint.** Attention sparsity is over *KV positions*, and each sequence
+has its *own* KV cache, so per-row subsets are natural. The dense/sparse decision is
+per-row-honorable in one forward via a `[B,1,Tq,Tk]` additive mask (quality-wise, no
+barrier). The only question is FLOP, set by the kernel:
+- **Rectangular gather (current SDPA):** physical `Tk` = one uniform `keep_num`; serving a
+  dense row forces `keep_num` = full for all (`kr.max()`), and masking surplus saves nothing
+  because the full `[B,H,Tq,Tk]` score matmul already happened. Per-row divergence costs the
+  max — today's erosion.
+- **Varlen / ragged attention (`flash_attn_varlen_func` + `cu_seqlens`):** each row packs its
+  own `keep_num`, FLOP = Σ_row `keep_num`. True per-row savings; a dense row pays its length
+  but sparse rows stay cheap. This breaks the union tax. Cost: a varlen kernel + ragged KV
+  layout — a real lift, and Nemotron currently uses SDPA.
+
+**Decision rule from this study:** if the divergence histogram shows rows mostly agree, keep
+the current consensus design (the union tax is small). If they diverge substantially, the
+next phase is **attention-varlen + per-row force-dense** (attention honors per-seq), with MLP
+remaining on **consensus + delta-cache** (it can't do better). Refresh-policy knobs (quorum
+instead of `force.any()`) are a cheaper partial mitigation worth measuring alongside.
