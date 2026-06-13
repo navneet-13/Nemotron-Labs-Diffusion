@@ -155,44 +155,53 @@ only last 2 layers notably more prunable.
 
 ---
 
-## 9. NEXT OPEN TASK — batch-size scaling & FLOP erosion (where we stopped, mid-brainstorm)
-**User goal (mixed):** extend column sparsity to higher batch (start batch=2, 4); first MEASURE how
-much FLOP-reduction *erodes* with batch; figure out how columns should be selected across a multi-
-sequence batch to maintain accuracy while keeping FLOP savings; minimize erosion.
+## 9. Batch-size scaling & FLOP erosion — COMPLETE (2026-06-13)
+Full writeup: `docs/batch_scaling_erosion.md`. Spec/plan:
+`docs/superpowers/specs/2026-06-13-batch-scaling-erosion-design.md`,
+`docs/superpowers/plans/2026-06-13-batch-scaling-erosion.md`. Tooling:
+`scripts/flop_analysis.py --erosion-analysis`; raw FLOP table `docs/batch_scaling_erosion_flop.md`.
 
-**The core problem (why batching erodes MLP FLOP savings):**
-- **Attention does NOT erode** — each query row attends only its own keep_num keys; per-row
-  independent. Batched attention sparsity already works (bs=8 validated). No union problem.
-- **MLP IS the bottleneck** — gate/up/down weights are SHARED across the batch. With per-sequence
-  kept-neuron sets, a batched GEMM must compute the **UNION** of kept neurons across all rows (then
-  each row masks the rest). As batch grows, |union| → 14336 (keep everything) → FLOP savings vanish.
-  Options: (a) per-seq union GEMM (accuracy ✓, FLOP erodes with batch); (b) shared consensus kept-set
-  for the batch (FLOP flat, per-seq accuracy risk — but the DELTA CACHE freezes mismatched neurons,
-  so error may be bounded → promising); (c) ragged per-seq (no GEMM efficiency); (d) cluster/bucket
-  sequences by kept-set similarity, shared mask per cluster (hybrid).
-- Sparse-dLLM data point: at N=8, per-head per-seq union ≈ 75% vs aggregate ≈ 92%. Their
-  `batch-scalling-column` branch NEVER implemented real batched selection — it's logging/offline-
-  union-analysis/CUDA-kernel infra only (`analyze_column_union.py` OR-reduces bs=1 logs).
+**Corrected mental model (the old brainstorm framing here was WRONG and the code/measurement
+refuted it):** the batched MLP does NOT take a per-seq union — `mlp_neuron_importance.mean(0,1)` is
+already a batch-shared CONSENSUS set, so MLP FLOP is flat-by-construction, not union-growing. The
+real erosion is two `max`-style collapses of the per-row drift decision: **(a) `force.any()`** (any
+row drifts → whole-batch dense refresh) and **(b) `kr.max()`** (per-row keep ratios collapse to the
+max so no row is under-served).
 
-**Plan discussed:** (1) measure erosion: run/instrument batch=2 and 4, report effective MLP keep
-fraction = |union| / 14336 (and attention union, ~0 erosion) and accuracy, vs batch=1. (2) Compare
-column-selection strategies for the MLP: per-seq-union vs shared-consensus(+delta) vs clustered.
-(3) Key hypothesis: consensus + delta-cache keeps FLOP flat with batch AND holds accuracy (delta
-bounds the per-seq mismatch error). Test it.
+**Measured result (config: adaptive τ=0.9 base0.5 + reactive drift + adaptive delta-cache MLP):**
+- **Accuracy batch-invariant:** B=1/2/4 = 91.2% / 91.2% / 90.8% (gsm8k, 250). Consensus-MLP +
+  per-row-attn holds quality at B>1.
+- **FLOP reduction erodes hard:** total-model matmul reduction **15.5% → 5.3% → 2.2%** (B=1/2/4).
+- **Dominant driver = (b) `kr.max()` keep-inflation, NOT (a) refresh.** avg attn keep_num
+  130→209.6→238.8; avg MLP keep frac 0.593→0.804→0.886; kr_spread 0→0.105→0.203. Meanwhile %SPARSE
+  *rose* (75→79.5), so refresh frequency (driver a) did NOT reduce sparse-step fraction — driver a's
+  divergence is real (force-vote: 4.9%→28.8%→46.6% of steps have ≥1 row forcing dense) but its FLOP
+  impact is swamped by keep-inflation.
+- **Throughput (TPF) still climbs:** 1.56→2.19→3.31 (≈2.1× at B=4) — batched forwards amortize;
+  orthogonal to the column-sparsity FLOP benefit.
 
-**Brainstorming Q1 (answered):** the FLOP goal is mixed — first measure erosion at bs=2/4, see if it
-can be minimized, decide column selection. (We were about to define the measurement + strategies.)
-**Caveat to keep front-of-mind:** the whole thing is FLOP-only until a fused kernel exists; batched
-matters most for throughput, which we currently don't realize. Decide whether the batch-scaling
-study is FLOP-theoretic (now) or waits for a kernel.
+**Conclusion / go-no-go:** per-row varlen attention is **NOT worth it** for total FLOP (attention
+kv-term is <1% of model FLOPs; the erosion that matters is the MLP, ~80%, and MLP erosion is
+*fundamental* — shared weights force a consensus keep-set that `kr.max()` inflates toward dense). The
+delta cache keeps accuracy flat but cannot keep FLOP cheap once the consensus keep-fraction inflates.
 
-**Immediate next step for next session:** resume brainstorming — define the batch=2/4 erosion
-measurement (metric = union-keep-fraction + accuracy), then design the multi-sequence column-
-selection strategy (lead candidate: shared-consensus + delta-cache). Then writing-plans → implement.
+**Follow-ups (cheap→expensive, NOT yet done):** (1) relax `kr.max()` → `kr.mean()`/percentile (≈1-line
+knob; recovers FLOP at B>1, accuracy cost bounded by delta cache — highest-leverage cheap experiment);
+(2) quorum refresh (`force` only if ≥k rows drift) instead of `force.any()`; (3) sequence bucketing by
+drift similarity to keep per-batch divergence low; (4) else treat delta-cache FLOP saving as a batch≈1
+feature and take batched throughput (TPF) as the separate B>1 win.
+
+**Code added this study (all merged):** per-row `last_kr_vec`/`last_force_vec` stash in
+`context.py`+`attention.py` (instrumentation, no behavior change); divergence/keep_num accumulators +
+`run_config_batched` + `--erosion-analysis` mode in `scripts/flop_analysis.py`; OOM fix (native bf16
+load) in `sparse_port/loader.py` and `evaluate.py`. Tests in `tests/test_flop_erosion.py`.
 
 ---
 
 ## 10. Status of background work
-Nothing running (all GPUs idle). Branch kept local, all committed. 56 tests green. The deferred
-method is the current default (`reactive_drift=False`); reactive is behind the flag; revert tag
-`drift-deferred-v1`.
+Nothing running (all GPUs idle). Branch kept local, all committed. Full CPU suite green (incl. new
+`test_flop_erosion.py`). The deferred method is still the default (`reactive_drift=False`); reactive
+behind the flag; revert tag `drift-deferred-v1`. **Env:** caches/models/tmp redirected to /eic via
+`/eic/data/n41/env.sh` (home fs is full at 51G/51G — `~/.bashrc` auto-source could NOT be added,
+pending home space; source it manually before runs). GPU runs need `PYTHONPATH=<repo-root>` for
+`scripts/flop_analysis.py` (it lives in scripts/, not the root).
