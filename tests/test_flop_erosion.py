@@ -65,3 +65,25 @@ def test_run_config_batched_populates_divergence():
     finally:
         del model
         torch.cuda.empty_cache()
+
+
+def test_build_erosion_config_is_adaptive_reactive_mlp():
+    cfg = flop_analysis.build_erosion_config()
+    assert cfg.enabled and cfg.dynamic and cfg.batched
+    assert cfg.keep_ratio == -1.0 and cfg.tau == 0.9 and cfg.base_ratio == 0.5
+    assert cfg.mlp_sparse and cfg.reactive_drift
+    assert cfg.fixed_update == 8 and cfg.per_head and cfg.pool_kernel_size == 3
+
+
+def test_render_erosion_table_has_one_row_per_batch():
+    rows = [
+        {"batch": 1, "pct_sparse": 60.0, "attn_ratio": 0.77, "mlp_ratio": 0.74,
+         "total_reduction": 21.0, "avg_attn_keep": 90.0, "avg_mlp_keep": 0.55,
+         "avg_kr_spread": 0.0, "force_vote_hist": {0: 100}, "div_steps": 100},
+        {"batch": 2, "pct_sparse": 50.0, "attn_ratio": 0.80, "mlp_ratio": 0.78,
+         "total_reduction": 17.0, "avg_attn_keep": 95.0, "avg_mlp_keep": 0.58,
+         "avg_kr_spread": 0.05, "force_vote_hist": {0: 60, 1: 40}, "div_steps": 100},
+    ]
+    md = flop_analysis.render_erosion_table(rows)
+    assert "| 1 |" in md and "| 2 |" in md
+    assert "%SPARSE" in md

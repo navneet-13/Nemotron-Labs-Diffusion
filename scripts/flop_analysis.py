@@ -391,6 +391,36 @@ def build_adaptive_mlp_configs():
     }
 
 
+def build_erosion_config():
+    """The fixed erosion-study config: adaptive attention + reactive drift + adaptive MLP,
+    batched. Identical to the batch=1 best-config runs; only batch size varies."""
+    from sparse_port.config import SparseConfig
+    return SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9,
+                        base_ratio=0.5, fixed_update=8, per_head=True, pool_kernel_size=3,
+                        batched=True, mlp_sparse=True, reactive_drift=True)
+
+
+def render_erosion_table(rows):
+    """Render the per-batch erosion rows (list of dicts) as a markdown table."""
+    L = ["# Batch-Scaling FLOP-Erosion — Measured\n",
+         "Config: adaptive attention (tau=0.9, base_ratio=0.5) + reactive drift + adaptive "
+         "delta-cache MLP, batched per-sequence column selection. Random gsm8k prompts, "
+         "left-padded. Only batch size varies.\n",
+         "| batch | %SPARSE | attn FLOP ratio | MLP FLOP ratio | total reduction % | "
+         "avg attn keep_num | avg MLP keep frac | avg kr spread | force-vote hist |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        L.append(
+            f"| {r['batch']} | {r['pct_sparse']:.1f} | {r['attn_ratio']:.3f} | "
+            f"{r['mlp_ratio']:.3f} | {r['total_reduction']:.1f} | {r['avg_attn_keep']:.1f} | "
+            f"{r['avg_mlp_keep']:.3f} | {r['avg_kr_spread']:.4f} | {r['force_vote_hist']} |"
+        )
+    L.append("\n**force-vote hist** = {n_rows_forcing_dense: step_count} per denoise step; "
+             "a mass at n>0 with n<batch is the `force.any()` over-refresh tax. **avg kr "
+             "spread** = mean(kr.max - kr.mean); >0 is the `kr.max()` keep_num inflation tax.\n")
+    return "\n".join(L)
+
+
 def load_gsm8k(limit):
     from datasets import load_dataset
     ds = load_dataset("openai/gsm8k", "main", split="test")
@@ -771,6 +801,12 @@ def main():
                    help="Run the FINAL adaptive-MLP FLOP analysis (MLP follows attention's "
                         "per-step ratio; deferred vs reactive). Writes --adaptive-mlp-out.")
     p.add_argument("--adaptive-mlp-out", default="docs/flop_analysis_adaptive.md")
+    p.add_argument("--erosion-analysis", action="store_true",
+                   help="Batch-scaling FLOP-erosion sweep (adaptive+reactive+MLP at each "
+                        "batch size). Writes --erosion-out.")
+    p.add_argument("--erosion-batches", default="1,2,4",
+                   help="Comma-separated batch sizes for --erosion-analysis.")
+    p.add_argument("--erosion-out", default="docs/batch_scaling_erosion_flop.md")
     args = p.parse_args()
 
     import torch
@@ -788,6 +824,47 @@ def main():
 
     if args.mlp_analysis:
         mlp_main(args, model, tokenizer, questions, set_accum)
+        return
+
+    if args.erosion_analysis:
+        import torch
+        cfg = build_erosion_config()
+        batches = [int(b) for b in args.erosion_batches.split(",")]
+
+        class _A:
+            block_length = args.block_length
+            max_new_tokens = args.max_new_tokens
+            threshold = args.threshold
+        rows = []
+        for B in batches:
+            _A.batch_size = B
+            acc = (run_config_batched(model, tokenizer, questions, cfg, set_accum, _A)
+                   if B > 1 else run_config(model, tokenizer, questions, cfg, set_accum, _A))
+            attn_ratio = acc.realized_ratio()
+            mlp_ratio = acc.mlp_realized_ratio()
+            # total-model matmul reduction: weight the kv-dependent attention term and the
+            # MLP term by their dense per-layer FLOP shares at the measured avg prefix.
+            comp = per_layer_flops(int(acc.avg_prefix()) + args.block_length)
+            kv_term = comp["attn_kv"]      # scores + av (kv_len-dependent term)
+            mlp_term = comp["mlp"]
+            total = comp["total"]
+            reduction = 100.0 * (
+                (kv_term * (1 - attn_ratio) + mlp_term * (1 - mlp_ratio)) / total)
+            rows.append({
+                "batch": B, "pct_sparse": acc.pct_sparse(),
+                "attn_ratio": attn_ratio, "mlp_ratio": mlp_ratio,
+                "total_reduction": reduction, "avg_attn_keep": acc.avg_attn_keep(),
+                "avg_mlp_keep": acc.avg_mlp_keep_frac(),
+                "avg_kr_spread": acc.avg_kr_spread(),
+                "force_vote_hist": acc.force_vote_hist, "div_steps": acc.div_steps,
+            })
+            print(f"[erosion] B={B}: %SPARSE={acc.pct_sparse():.1f} "
+                  f"attn={attn_ratio:.3f} mlp={mlp_ratio:.3f} "
+                  f"reduction={reduction:.1f}% kr_spread={acc.avg_kr_spread():.4f} "
+                  f"hist={acc.force_vote_hist}", flush=True)
+        with open(args.erosion_out, "w") as fh:
+            fh.write(render_erosion_table(rows))
+        print(f"[erosion] wrote {args.erosion_out}", flush=True)
         return
 
     configs = build_configs()
