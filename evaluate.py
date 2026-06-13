@@ -370,7 +370,7 @@ def load(args) -> tuple:
     print(f"Loading {args.model} ...", file=sys.stderr, flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    m = AutoModel.from_pretrained(args.model, trust_remote_code=True).to(args.device).to(dtype)
+    m = AutoModel.from_pretrained(args.model, trust_remote_code=True, torch_dtype=dtype).to(args.device)
 
     if args.lora or args.lora_path:
         from peft import PeftModel
