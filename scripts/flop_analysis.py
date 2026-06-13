@@ -171,7 +171,7 @@ class Accum:
         n_votes = int(force_vec.sum().item())
         self.force_vote_hist[n_votes] = self.force_vote_hist.get(n_votes, 0) + 1
         kr = kr_vec.float()
-        self.kr_spread_sum += float(kr.max().item() - kr.mean().item())
+        self.kr_spread_sum += float((kr.max() - kr.mean()).item())
         self.div_steps += 1
 
     def avg_kr_spread(self):
@@ -180,6 +180,8 @@ class Accum:
         return self.kr_spread_sum / self.div_steps
 
     def avg_attn_keep(self):
+        """Average attention keep_num over SPARSE calls — a raw sparse-prefix TOKEN
+        COUNT (not a fraction; contrast avg_mlp_keep_frac which is k/I)."""
         if self.attn_keep_calls == 0:
             return 0.0
         return self.attn_keep_sum / self.attn_keep_calls
@@ -241,16 +243,20 @@ def install_instrumentation():
                         else:
                             acc.dense_steps += 1
                     # batch-divergence: record per-row vectors once per forward (layer 0).
+                    # In reactive mode (the erosion-study config) the drift step re-stashes
+                    # last_force_vec/last_kr_vec FRESH every denoise step after the block's
+                    # first step, so per-step recording is never stale. (reset_block clears
+                    # them to None; the first step of each block has no drift ref and is
+                    # correctly skipped by the `is not None` guard.)
                     if self.layer_idx == 0 and ctx is not None:
                         fv, kv = ctx.last_force_vec[0], ctx.last_kr_vec[0]
                         if fv is not None and kv is not None:
                             acc.record_divergence(fv, kv)
                     # attention keep_num (per SPARSE call, all layers) for avg keep.
-                    if cache_state == 2 and ctx is not None:
-                        sk, _sv2 = ctx.sparse_cache.get(self.layer_idx)
-                        if sk is not None:
-                            acc.attn_keep_sum += sk.shape[-2]
-                            acc.attn_keep_calls += 1
+                    # Reuse `sk` fetched above (defined whenever cache_state == 2).
+                    if cache_state == 2 and sk is not None:
+                        acc.attn_keep_sum += sk.shape[-2]
+                        acc.attn_keep_calls += 1
             except Exception as e:   # never let instrumentation break a run
                 sys.stderr.write(f"[instrument] {e!r}\n")
 

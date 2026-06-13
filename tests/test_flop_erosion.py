@@ -27,3 +27,8 @@ def test_accum_attn_keep_average():
     acc.attn_keep_sum = 30
     acc.attn_keep_calls = 3
     assert abs(acc.avg_attn_keep() - 10.0) < 1e-9
+
+
+def test_accum_avg_kr_spread_empty_is_zero():
+    acc = flop_analysis.Accum()
+    assert acc.avg_kr_spread() == 0.0
