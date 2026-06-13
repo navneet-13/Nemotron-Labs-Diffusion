@@ -1,4 +1,5 @@
 import importlib.util, pathlib
+import pytest
 import torch
 
 # Load scripts/flop_analysis.py as a module (it's a script, not a package member).
@@ -34,9 +35,6 @@ def test_accum_avg_kr_spread_empty_is_zero():
     assert acc.avg_kr_spread() == 0.0
 
 
-import pytest
-
-
 @pytest.mark.gpu
 def test_run_config_batched_populates_divergence():
     """B=2 erosion run on the real model populates the divergence accumulators sanely:
@@ -46,17 +44,24 @@ def test_run_config_batched_populates_divergence():
     from sparse_port.config import SparseConfig
 
     model, tok = load_model(device="cuda", dtype=torch.bfloat16)
-    set_accum = flop_analysis.install_instrumentation()
-    cfg = SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9,
-                       base_ratio=0.5, fixed_update=8, per_head=True, pool_kernel_size=3,
-                       batched=True, mlp_sparse=True, reactive_drift=True)
+    try:
+        set_accum = flop_analysis.install_instrumentation()
+        cfg = SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9,
+                           base_ratio=0.5, fixed_update=8, per_head=True, pool_kernel_size=3,
+                           batched=True, mlp_sparse=True, reactive_drift=True)
 
-    class _Args:
-        block_length = 8; max_new_tokens = 64; threshold = 0.9; batch_size = 2
-    qs = flop_analysis.load_gsm8k(4)
-    acc = flop_analysis.run_config_batched(model, tok, qs, cfg, set_accum, _Args())
+        class _Args:
+            block_length = 8
+            max_new_tokens = 64
+            threshold = 0.9
+            batch_size = 2
+        qs = flop_analysis.load_gsm8k(4)
+        acc = flop_analysis.run_config_batched(model, tok, qs, cfg, set_accum, _Args())
 
-    assert acc.div_steps > 0
-    assert sum(acc.force_vote_hist.values()) == acc.div_steps
-    assert acc.avg_kr_spread() >= 0.0
-    assert acc.attn_keep_calls > 0
+        assert acc.div_steps > 0
+        assert sum(acc.force_vote_hist.values()) == acc.div_steps
+        assert acc.avg_kr_spread() >= 0.0
+        assert acc.attn_keep_calls > 0
+    finally:
+        del model
+        torch.cuda.empty_cache()
