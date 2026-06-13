@@ -117,6 +117,12 @@ class Accum:
         self.mlp_filter_calls = 0       # cs==1 (full dense rebuild)
         self.mlp_dense_calls = 0        # cs==2 but no idx yet (dense fallback)
         self.mlp_sparse_keep_sum = 0    # sum of kept-neuron count k over SPARSE calls
+        # --- batch-divergence instrumentation (read from ctx.last_force_vec/kr_vec) ---
+        self.div_steps = 0                 # denoise steps with a recorded per-row vector
+        self.force_vote_hist = {}          # {n_rows_forcing_dense: count_of_steps}
+        self.kr_spread_sum = 0.0           # sum over steps of (kr.max() - kr.mean())
+        self.attn_keep_sum = 0             # sum of attention keep_num over SPARSE calls
+        self.attn_keep_calls = 0           # number of SPARSE attention calls counted
 
     def avg_prefix(self):
         return self.prefix_sum / max(self.denoise_calls, 1)
@@ -159,6 +165,24 @@ class Accum:
         if self.mlp_sparse_calls == 0:
             return float("nan")
         return (self.mlp_sparse_keep_sum / self.mlp_sparse_calls) / INTERMEDIATE
+
+    def record_divergence(self, force_vec, kr_vec):
+        """Record one denoise step's per-row force-dense votes and kr spread."""
+        n_votes = int(force_vec.sum().item())
+        self.force_vote_hist[n_votes] = self.force_vote_hist.get(n_votes, 0) + 1
+        kr = kr_vec.float()
+        self.kr_spread_sum += float(kr.max().item() - kr.mean().item())
+        self.div_steps += 1
+
+    def avg_kr_spread(self):
+        if self.div_steps == 0:
+            return 0.0
+        return self.kr_spread_sum / self.div_steps
+
+    def avg_attn_keep(self):
+        if self.attn_keep_calls == 0:
+            return 0.0
+        return self.attn_keep_sum / self.attn_keep_calls
 
 
 def install_instrumentation():
@@ -216,6 +240,17 @@ def install_instrumentation():
                             acc.filter_steps += 1
                         else:
                             acc.dense_steps += 1
+                    # batch-divergence: record per-row vectors once per forward (layer 0).
+                    if self.layer_idx == 0 and ctx is not None:
+                        fv, kv = ctx.last_force_vec[0], ctx.last_kr_vec[0]
+                        if fv is not None and kv is not None:
+                            acc.record_divergence(fv, kv)
+                    # attention keep_num (per SPARSE call, all layers) for avg keep.
+                    if cache_state == 2 and ctx is not None:
+                        sk, _sv2 = ctx.sparse_cache.get(self.layer_idx)
+                        if sk is not None:
+                            acc.attn_keep_sum += sk.shape[-2]
+                            acc.attn_keep_calls += 1
             except Exception as e:   # never let instrumentation break a run
                 sys.stderr.write(f"[instrument] {e!r}\n")
 
