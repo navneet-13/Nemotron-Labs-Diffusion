@@ -243,11 +243,15 @@ def install_instrumentation():
                         else:
                             acc.dense_steps += 1
                     # batch-divergence: record per-row vectors once per forward (layer 0).
-                    # In reactive mode (the erosion-study config) the drift step re-stashes
-                    # last_force_vec/last_kr_vec FRESH every denoise step after the block's
-                    # first step, so per-step recording is never stale. (reset_block clears
-                    # them to None; the first step of each block has no drift ref and is
-                    # correctly skipped by the `is not None` guard.)
+                    # NOTE: this wrapper records BEFORE calling real_forward (which is where the
+                    # stash happens), so last_force_vec/last_kr_vec hold the PREVIOUS denoise
+                    # step's drift decision -- the divergence histogram + kr_spread are thus
+                    # one step lagged, and the final drift step of each block is never read
+                    # (reset_block clears to None; first block step has no drift ref -> skipped
+                    # by the is-not-None guard). This is acceptable: these are distributional
+                    # corroborating metrics (driver a), robust to a one-step shift. The
+                    # load-bearing keep metrics (avg_attn_keep, avg_mlp_keep_frac, the realized
+                    # ratios) are read FRESH from the current cache, NOT lagged.
                     if self.layer_idx == 0 and ctx is not None:
                         fv, kv = ctx.last_force_vec[0], ctx.last_kr_vec[0]
                         if fv is not None and kv is not None:
