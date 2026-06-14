@@ -109,6 +109,7 @@ def test_render_erosion_table_has_one_row_per_batch():
     md = flop_analysis.render_erosion_table(rows)
     assert "| 1 |" in md and "| 2 |" in md
     assert "%SPARSE" in md
-    # the reframed caption must warn the two denominators are not complementary
-    assert "NOT" in md and "complementary" in md
+    # caption must name both drivers and warn the vote share is not 1 - %SPARSE
+    assert "Driver A" in md and "Driver B" in md
+    assert "1 - %SPARSE" in md
     assert "force-dense share" in md

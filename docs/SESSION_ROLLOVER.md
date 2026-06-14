@@ -17,7 +17,7 @@ Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
 2. **MLP delta-cache neuron-sparsity** (Chipmunk-style freeze-not-zero) — accuracy-neutral, ~21%
    total-model FLOP cut at batch=1.
 3. **Batch-scaling FLOP-erosion study** (this session) — accuracy stays flat at B=1/2/4 but the
-   FLOP saving erodes 15.5%→2.2%; root cause + go/no-go decided (see §8).
+   FLOP saving erodes 15.4%→2.1% (both drivers material, ≈⅓ refresh/⅔ keep-inflation); go/no-go decided (§8).
 
 **Two standing caveats:**
 - **No wall-clock speedup** as implemented — the sparse path is ~1.9× *slower* than dense despite
@@ -167,9 +167,12 @@ vote `force [B]` (`cosine_drift_batched`/`adaptive_keep_ratio_batched`). But the
   under-served." ⇒ one high-drift row (kr→1.0) forces the whole batch toward dense.
 - **`force.any()`**: any row drifting below τ forces a whole-batch dense refresh.
 Both are deliberate **over-serve** choices (correctness-conservative; rectangular-tensor /
-shared-cache_state constraint). **They are the entire reason batching erodes the FLOP saving** (§8).
-The instrumentation stashes the pre-collapse `kr`/`force` vectors (`last_kr_vec`/`last_force_vec`) so
-the study could measure the divergence directly.
+shared-cache_state constraint). **They are the entire reason batching erodes the FLOP saving** (§8),
+and they erode through DIFFERENT metrics: **`force.any()` → realized %SPARSE falls** (whole steps
+forced dense; reactive `eff_cs=1`), **`kr.max()` → keep_frac rises** (surviving sparse steps keep
+more). MLP saving = `%SPARSE·(1−keep_frac)`; measured split ≈ ⅓ refresh / ⅔ keep-inflation (NOT
+"force.any swamped" — that was a metric bug, §10 #10). The instrumentation stashes the pre-collapse
+`kr`/`force` vectors (`last_kr_vec`/`last_force_vec`) so the study measures the divergence directly.
 
 ---
 
@@ -208,30 +211,31 @@ Writeup `docs/batch_scaling_erosion.md`; raw `docs/batch_scaling_erosion_flop.md
 `docs/superpowers/plans/2026-06-13-batch-scaling-erosion.md`. Config: adaptive τ=0.9 base0.5 +
 reactive drift + adaptive delta-cache MLP. FLOP/structural on 32 random gsm8k problems; accuracy 250.
 
-| batch | %SPARSE | attn ratio | MLP ratio | **total reduction** | avg attn keep_num | avg MLP keep | kr_spread | force-dense share | accuracy | TPF |
+| batch | %SPARSE (realized) | attn ratio | MLP ratio | **total reduction** | avg attn keep_num | avg MLP keep | kr_spread | force-dense share | accuracy | TPF |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 75.0 | 0.731 | 0.810 | **15.5%** | 130.0 | 0.593 | 0.000 | 12.4% (n=2524) | 91.20% | 1.56 |
-| 2 | 77.1 | 0.852 | 0.936 | **5.3%** | 209.6 | 0.804 | 0.112 | 32.3% (n=2111) | 91.20% | 2.19 |
-| 4 | 79.5 | 0.882 | 0.974 | **2.2%** | 238.8 | 0.886 | 0.212 | 47.9% (n=1478) | 90.80% | 3.31 |
+| 1 | 46.8 | 0.821 | 0.810 | **15.4%** | 122.6 | 0.593 | 0.000 | 12.4% (n=2524) | 91.20% | 1.56 |
+| 2 | 32.7 | 0.953 | 0.936 | **5.2%** | 221.7 | 0.804 | 0.112 | 32.3% (n=2111) | 91.20% | 2.19 |
+| 4 | 22.6 | 0.981 | 0.974 | **2.1%** | 277.3 | 0.886 | 0.212 | 47.9% (n=1478) | 90.80% | 3.31 |
 
-(force-vote column = **force-dense share** = fraction of the `n` *drift-measured* steps with ≥1 row
-voting dense — over div_steps, NOT `1−%SPARSE`. Numbers regenerated 2026-06-14 after the lag fix
-§10 #9; old lagged values were 4.9/28.8/46.6% over n=1844/1575/1133. Load-bearing keep metrics
-unchanged.)
+(**%SPARSE = realized sparse fraction** = denoise attn calls that actually ran sparse (eff_cs==2,
+all layers). force-dense share = ≥1-row-voting-dense over div_steps (NOT 1−%SPARSE). All regenerated
+2026-06-14 after the §10 #9 + #10 metric fixes; old buggy values: %SPARSE 75/77/79.5 (scheduled
+cadence), attn ratio 0.731/0.852/0.882, force-dense 4.9/28.8/46.6%. MLP ratios + keep fracs unchanged.)
 
 **Findings:**
 - **Accuracy batch-invariant (~91%)** — consensus-MLP + per-row-attn + delta-cache holds quality.
-- **FLOP saving collapses 15.5%→5.3%→2.2%** (~7× loss B=1→4).
-- **Dominant driver = `kr.max()` keep-inflation (driver b), NOT `force.any()` refresh (driver a).**
-  Keep metrics inflate toward dense (attn keep 130→239, MLP keep 0.59→0.89, kr_spread 0→0.20) while
-  **%SPARSE *rose*** (75→79.5) — so refresh frequency did NOT reduce the sparse fraction. Divergence
-  is real (force-dense share over drift-measured steps: 12.4%→32.3%→47.9%) but its FLOP impact is
-  swamped by keep-inflation. NOTE force-dense share is over div_steps, a DIFFERENT denominator than
-  %SPARSE — not `1−%SPARSE`; a vote is a per-row intent usually absorbed as a wider sparse step.
+- **FLOP saving collapses 15.4%→5.2%→2.1%** (~7× loss B=1→4). Headline robust (MLP-dominated).
+- **BOTH drivers material — corrected.** MLP saving factors EXACTLY as `%SPARSE·(1−keep_frac)`, and
+  both factors degrade: realized **%SPARSE FALLS 46.8→22.6%** (driver a, `force.any()` refresh — more
+  whole steps forced dense) AND **MLP keep frac RISES 0.59→0.89** (driver b, `kr.max()` inflation).
+  Log-share split ≈ **⅓ refresh / ⅔ keep-inflation**. The earlier "driver a swamped, kr.max dominant"
+  claim was WRONG — it rested on the buggy scheduled-cadence %SPARSE (§10 #10) that couldn't see
+  reactive refreshes. force.any() DOES flip the whole step dense same-step (`attention.py:152`
+  `eff_cs=1 if force.any()`), so votes 12.4→47.9% map directly to the falling %SPARSE.
 - **Throughput climbs anyway:** TPF 1.56→2.19→3.31 (~2.1× at B=4; avg_nfe 147.7→72.4) — batched
   forwards amortize, orthogonal to the sparsity FLOP benefit.
 
-**Attention vs MLP:** attention erodes mildly (0.731→0.882) and *could* be fixed per-row (varlen),
+**Attention vs MLP:** attention erodes (realized 0.821→0.981) and *could* be fixed per-row (varlen),
 but is <1% of FLOPs. MLP erodes severely (0.810→0.974), is ~80% of FLOPs, and **cannot** be fixed
 per-row (shared gate/up/down weights force a consensus set; per-row would mean union→dense or per-row
 GEMVs that kill the batched GEMM). So the fixable part doesn't matter and the part that matters isn't
@@ -276,6 +280,18 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
    explicit and never read as `1−%SPARSE`; regression test
    `test_force_dense_share_over_div_steps_not_pct_sparse`. (Earlier `effc983` only corrected the
    comment; this session actually fixes the instrumentation.)
+10. **`%SPARSE` measured the SCHEDULE, not reality — FIXED (2026-06-14), overturned a conclusion.**
+   The attention instrumentation counted sparse/filter steps off the loop-scheduled `ctx.cache_state`
+   (layer 0 only). In reactive mode drift forces dense via the per-layer `eff_cs`
+   (`layer_cache_state[L]`, `attention.py:152`), which never touches `ctx.cache_state` — so the old
+   `%SPARSE` reported the fixed `fixed_update` cadence (75/77/79.5, ~batch-invariant) and was BLIND to
+   every reactive refresh. The attention FLOP ratio was charged off the same scheduled state (so old
+   attn ratio 0.731/0.852/0.882 mis-charged forced-dense steps as sparse). **Fix:** `instrumented_forward`
+   now resolves the realized `eff_cs` post-forward (mirroring the MLP path) and counts every layer's
+   call → realized %SPARSE 46.8/32.7/22.6%, attn ratio 0.821/0.953/0.981. This OVERTURNED the earlier
+   "driver a (refresh) swamped, kr.max dominant" finding: with the real %SPARSE both drivers are
+   material (≈⅓ refresh / ⅔ keep-inflation). Total reduction barely moved (15.5/5.3/2.2→15.4/5.2/2.1%;
+   MLP-dominated, MLP path always used eff_cs). MLP keep fracs + ratios unchanged. 65 CPU tests green.
 
 ---
 
@@ -294,11 +310,12 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
 
 ## 12. Open follow-ups / ideas (NONE in progress; pick if continuing)
 1. **`kr.max()` → `kr.mean()` / percentile sweep** (≈1-line knob in attention.py reactive + deferred
-   batched branches). Highest-leverage cheap experiment: directly tames the dominant erosion driver;
-   keeps fewer columns/neurons at B>1, under-serving high-drift rows but **bounded by the delta cache**
-   for the MLP. Measure accuracy vs FLOP across B=1/2/4. *This is the recommended next step.*
-2. **Quorum refresh** — `force` only if ≥k rows drift, instead of `force.any()`. Minor here (driver a
-   is secondary) but pairs with #1.
+   batched branches). Attacks driver b (the larger, ~⅔); keeps fewer columns/neurons at B>1,
+   under-serving high-drift rows but **bounded by the delta cache** for the MLP. Measure accuracy vs
+   FLOP across B=1/2/4. *Recommended next step.*
+2. **Quorum refresh** — `force` only if ≥k rows drift, instead of `force.any()`. Attacks driver a,
+   which is **~⅓ of the erosion — material, NOT secondary** (corrected; the `force.any()` "any one row
+   → whole batch dense" is the over-refresh tax). Comparably worthwhile to #1; pairs with it.
 3. **Sequence bucketing** — batch similar-drift sequences so per-batch divergence (and `kr.max()`
    inflation) stays low. Moderate plumbing; attacks the root cause.
 4. **Fused sparse-MLP CUDA kernel** — the only path to actual wall-clock speedup from the ~21% FLOP

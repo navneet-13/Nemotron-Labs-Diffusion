@@ -88,10 +88,11 @@ class Accum:
         self.q_kv_dense = 0       # sum q_len * kv_dense-equivalent (no pruning)
         self.denoise_calls = 0    # per-layer denoise attention calls
         self.prefix_sum = 0       # sum of full-prefix lengths over denoise calls
-        # step-granularity (counted at layer_idx == 0 only)
-        self.sparse_steps = 0
-        self.filter_steps = 0
-        self.dense_steps = 0      # enabled=False denoise steps (cache_state 0)
+        # REALIZED denoise attention calls by the state that actually ran (eff_cs), over
+        # ALL layers. Their sum == denoise_calls. %SPARSE = sparse/(sparse+filter+dense).
+        self.sparse_steps = 0     # ran the sparse (kept-prefix) path  (eff_cs == 2)
+        self.filter_steps = 0     # ran dense + rebuilt sparse prefix  (eff_cs == 1)
+        self.dense_steps = 0      # dense passthrough                  (eff_cs == 0)
         # context (prefill + refresh) attention, for transparency
         self.ctx_q_kv = 0
         self.ctx_calls = 0
@@ -134,6 +135,9 @@ class Accum:
         return self.sparse_steps + self.filter_steps + self.dense_steps
 
     def pct_sparse(self):
+        """Realized %SPARSE: fraction of denoise attention calls that ACTUALLY ran the
+        sparse path (eff_cs == 2), over all layers. Reflects reactive force-dense; this is
+        the objective 'what fraction was sparse', not the loop's scheduled cadence."""
         denom = self.total_denoise_steps()
         return 100.0 * self.sparse_steps / max(denom, 1)
 
@@ -216,15 +220,37 @@ def install_instrumentation():
     def set_accum(acc):
         state["acc"] = acc
 
+    def _realized_cache_state(ctx, layer_idx):
+        """The state attention ACTUALLY executed this call (== what sparse_attention_forward
+        and the MLP use): in reactive mode each layer follows its own layer_cache_state[L]
+        (drift can force dense same-step); otherwise the loop-scheduled ctx.cache_state.
+        MUST be read AFTER real_forward -- reactive sets layer_cache_state inside it."""
+        if ctx is None:
+            return 0
+        if (ctx.cfg.reactive_drift and ctx.cfg.dynamic and ctx.cache_state != 0
+                and ctx.layer_cache_state[layer_idx] is not None):
+            return ctx.layer_cache_state[layer_idx]
+        return ctx.cache_state
+
     def instrumented_forward(self, hidden_states, position_embeddings, attention_mask,
                              past_key_values=None, cache_position=None, use_cache=False,
                              **kwargs):
+        q_len = hidden_states.shape[1]
+
+        out = real_forward(
+            self, hidden_states, position_embeddings, attention_mask,
+            past_key_values=past_key_values, cache_position=cache_position,
+            use_cache=use_cache, **kwargs,
+        )
+
+        # All accounting happens AFTER real_forward so we read the REALIZED per-layer state
+        # (reactive force-dense is decided inside the forward, in layer_cache_state). Denoise
+        # steps don't append to past_key_values (use_cache=False), so the committed prefix is
+        # unchanged across the call and is safe to read here.
         acc = state["acc"]
         if acc is not None:
             try:
                 ctx = getattr(self, "_sparse_ctx", None)
-                cache_state = ctx.cache_state if ctx is not None else 0
-                q_len = hidden_states.shape[1]
                 old_k, _ = _read_prefix(past_key_values, self.layer_idx)
                 full_prefix = old_k.shape[-2] if old_k is not None else 0
                 kv_dense = full_prefix + q_len
@@ -234,55 +260,40 @@ def install_instrumentation():
                     acc.ctx_q_kv += q_len * kv_dense
                     acc.ctx_calls += 1
                 else:
-                    # denoise step (the only place column sparsity acts).
-                    sparse_prefix = full_prefix
-                    if cache_state == 2 and ctx is not None:
+                    # Denoise step. cs = the state attention REALLY ran (not the schedule).
+                    cs = _realized_cache_state(ctx, self.layer_idx)
+                    sparse_prefix = full_prefix          # FILTER/dense attend the full prefix
+                    sk = None
+                    if cs == 2 and ctx is not None:      # SPARSE: attended the kept prefix
                         sk, _sv = ctx.sparse_cache.get(self.layer_idx)
                         if sk is not None:
                             sparse_prefix = sk.shape[-2]
-                    kv_sparse = sparse_prefix + q_len
-                    acc.q_kv_sparse += q_len * kv_sparse
+                    acc.q_kv_sparse += q_len * (sparse_prefix + q_len)
                     acc.q_kv_dense += q_len * kv_dense
                     acc.denoise_calls += 1
                     acc.prefix_sum += full_prefix
-                    if self.layer_idx == 0:   # count steps once per forward
-                        if cache_state == 2:
-                            acc.sparse_steps += 1
-                        elif cache_state == 1:
-                            acc.filter_steps += 1
-                        else:
-                            acc.dense_steps += 1
-                    # attention keep_num (per SPARSE call, all layers) for avg keep.
-                    # Reuse `sk` fetched above (defined whenever cache_state == 2).
-                    if cache_state == 2 and sk is not None:
+                    # %SPARSE = fraction of denoise attention calls that REALLY ran sparse,
+                    # over ALL layers (in reactive mode layers diverge, so per-call is the
+                    # only objective count -- a per-layer-0 count would misrepresent the rest).
+                    if cs == 2:
+                        acc.sparse_steps += 1
+                    elif cs == 1:
+                        acc.filter_steps += 1
+                    else:
+                        acc.dense_steps += 1
+                    if cs == 2 and sk is not None:
                         acc.attn_keep_sum += sk.shape[-2]
                         acc.attn_keep_calls += 1
+
+                    # Batch-divergence (per-row drift vectors), recorded once per forward at
+                    # layer 0. Read post-forward (fresh) -> no one-step lag, every drift step
+                    # counted. Denominator is `div_steps` (drift-MEASURED steps), a DIFFERENT
+                    # population from the realized-step count above -- reported separately.
+                    if self.layer_idx == 0 and ctx is not None:
+                        fv, kv = ctx.last_force_vec[0], ctx.last_kr_vec[0]
+                        if fv is not None and kv is not None:
+                            acc.record_divergence(fv, kv)
             except Exception as e:   # never let instrumentation break a run
-                sys.stderr.write(f"[instrument] {e!r}\n")
-
-        out = real_forward(
-            self, hidden_states, position_embeddings, attention_mask,
-            past_key_values=past_key_values, cache_position=cache_position,
-            use_cache=use_cache, **kwargs,
-        )
-
-        # Batch-divergence: record THIS step's per-row drift vectors AFTER real_forward,
-        # which is where attention stashes last_force_vec/last_kr_vec (attention.py:146 /
-        # :327). Reading post-forward (not pre-forward) removes the one-step lag -- the
-        # force-vote histogram + kr_spread now reflect the current step's decision, and
-        # every block's final drift step is counted. Recorded once per forward (layer 0),
-        # denoise steps only; prefill/refresh (use_cache) and each block's first step have
-        # no drift ref -> last_*_vec is None -> skipped. The denominator is `div_steps`
-        # (drift-MEASURED steps), a DIFFERENT population from %SPARSE's per-forward step
-        # count -- the two are reported separately and are NOT complementary fractions.
-        if acc is not None and not use_cache and getattr(self, "layer_idx", None) == 0:
-            try:
-                post_ctx = getattr(self, "_sparse_ctx", None)
-                if post_ctx is not None:
-                    fv, kv = post_ctx.last_force_vec[0], post_ctx.last_kr_vec[0]
-                    if fv is not None and kv is not None:
-                        acc.record_divergence(fv, kv)
-            except Exception as e:
                 sys.stderr.write(f"[instrument] {e!r}\n")
 
         return out
@@ -439,17 +450,21 @@ def render_erosion_table(rows):
             f"{r['avg_mlp_keep']:.3f} | {r['avg_kr_spread']:.4f} | {share:.1f}% (n={div}) | "
             f"{r['force_vote_hist']} |"
         )
-    L.append("\n**Load-bearing metrics** (read FRESH from the live cache, no lag): the realized "
-             "FLOP ratios, **avg attn keep_num**, **avg MLP keep frac**. Keep-inflation in these is "
-             "the dominant erosion driver (`kr.max()`).\n")
-    L.append("**Divergence diagnostics** (corroborating only): **avg kr spread** = "
-             "mean(kr.max - kr.mean); >0 is the `kr.max()` over-serve gap. **force-vote hist** = "
-             "{n_rows_forcing_dense: step_count}; **force-dense share** = fraction of those steps "
-             "with >=1 row voting dense. NOTE: the denominator here is `div_steps` "
-             "(drift-MEASURED steps), a DIFFERENT population from %SPARSE's per-forward step count. "
-             "force-dense share is NOT `1 - %SPARSE`: a vote is a per-row *intent*, and under the "
-             "rectangular cache it is usually absorbed as a wider sparse step (`kr.max()` over-serve), "
-             "not a realized dense FILTER step. Do not read the two as complementary fractions.\n")
+    L.append("\n**%SPARSE** = fraction of denoise attention calls that REALLY ran the sparse path "
+             "(realized eff_cs==2, all layers), so it falls as reactive force-dense refreshes rise. "
+             "The MLP saving factors exactly as `(%SPARSE/100) * (1 - keep_frac)`, separating the two "
+             "erosion drivers:\n")
+    L.append("- **Driver A, refresh** (`force.any()`): `%SPARSE` falls with batch -- more steps are "
+             "forced fully dense. Each sparse step keeps fewer-but the count of sparse steps shrinks.\n")
+    L.append("- **Driver B, keep-inflation** (`kr.max()`): **avg MLP keep frac** / **avg attn keep_num** "
+             "rise -- the steps that DO stay sparse keep more columns/neurons. **avg kr spread** = "
+             "mean(kr.max - kr.mean) is the per-step over-serve gap driving this.\n")
+    L.append("Both are material; decompose the MLP-ratio change across batches to weight them.\n")
+    L.append("**force-dense share** = fraction of the `n` drift-MEASURED steps (div_steps) in which "
+             ">=1 row voted dense -- a per-row *intent* signal that EXPLAINS why %SPARSE falls "
+             "(in reactive mode `force.any()` flips the whole step dense same-step). Its denominator "
+             "(div_steps) differs from %SPARSE's (all denoise calls), so it is a corroborating "
+             "diagnostic, not arithmetically `1 - %SPARSE`.\n")
     return "\n".join(L)
 
 
