@@ -1,207 +1,314 @@
 # Session Rollover — Sparse-dLLM column-sparsity port to Nemotron-Labs-Diffusion
 
-**Purpose:** lossless context handoff. Everything needed to reconstruct the project state, results,
-decisions, bugs, and the next open task. Last updated 2026-06-13.
+**Purpose:** lossless context handoff. Everything needed to reconstruct the project state,
+results, decisions, fixes, gotchas, decided-AGAINST items, and open follow-ups — so the next
+session does **no redundant work**. Last updated **2026-06-13** (end of the batch-scaling study).
+
+> Read order to resume: §0 (state) → §1 (env, READ before running anything) → §11 (NOT-TODOs, so
+> you don't redo decided-against work) → §12 (open follow-ups) → §13 (doc/commit index).
 
 ---
 
 ## 0. TL;DR / current state
-We ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
-Nemotron-Labs-Diffusion-8B. **Attention** column-sparsity (KV-prefix pruning) and **MLP**
-delta-cache neuron-sparsity both work and are accuracy-neutral on GSM8K. Built subagent-driven
-(superpowers), heavily reviewed, 56 tests pass. All on a **local** branch, nothing pushed.
+Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
+**Nemotron-Labs-Diffusion-8B**. Three sub-projects, all **COMPLETE**, on a **local** branch
+(nothing pushed):
+1. **Attention column-sparsity** (KV-prefix pruning, adaptive ratio) — accuracy-neutral on gsm8k.
+2. **MLP delta-cache neuron-sparsity** (Chipmunk-style freeze-not-zero) — accuracy-neutral, ~21%
+   total-model FLOP cut at batch=1.
+3. **Batch-scaling FLOP-erosion study** (this session) — accuracy stays flat at B=1/2/4 but the
+   FLOP saving erodes 15.5%→2.2%; root cause + go/no-go decided (see §8).
 
-**The big caveat:** there is **NO wall-clock speedup** as implemented — the sparse path is ~1.9×
-*slower* than dense despite ~21% fewer FLOPs, because the `weight[idx]` gather + sliced matmul
-isn't GPU-kernel-efficient. Realizing the FLOP saving as speed needs a **fused sparse-MLP CUDA
-kernel** (not built).
+**Two standing caveats:**
+- **No wall-clock speedup** as implemented — the sparse path is ~1.9× *slower* than dense despite
+  ~21% fewer FLOPs, because `weight[idx]` gather + sliced matmul isn't cuBLAS-efficient. Realizing
+  the FLOP saving as speed needs a **fused sparse-MLP CUDA kernel** (not built).
+- **Batching erodes the FLOP saving** (the `kr.max()`/`force.any()` collapse, §6/§8) but **lifts
+  throughput** (TPF) regardless.
 
-**Next open task (where we stopped):** extend to higher batch sizes (2, 4) — measure how much the
-FLOP-reduction *erodes* with batch, and decide how columns should be selected across a multi-
-sequence batch. Brainstorming was in progress (see §9).
+**No active open implementation task.** The batch-scaling study closed with a decision (per-row
+varlen attention = NO-GO). The cheapest *optional* next experiment is the `kr.max()`→`kr.mean()`
+sweep (§12 #1). Branch is clean, 63 CPU tests green, nothing running.
 
 ---
 
-## 1. Environment & how to run
+## 1. Environment & how to run  ← READ THIS BEFORE RUNNING ANYTHING
 - **Worktree (cwd):** `/research/data/transfer/data/n41/Nemotron-Labs-Diffusion/.claude/worktrees/sparse-attn-port`
-- **Branch:** `worktree-sparse-attn-port` (LOCAL only; never pushed). `origin` = `git@github.com:NVlabs/Nemotron-Labs-Diffusion.git` (upstream — do NOT push without explicit OK).
-- **Revert tag:** `drift-deferred-v1` (commit 7039e98) = deferred-drift-only, before reactive added.
-- **Env:** `source /eic/data/n41/nemotron-diff/env.sh` then use `"$ENV_PREFIX/bin/python"` (= `/eic/data/n41/nemotron-diff/envs/diff/bin/python`). Python 3.11, **torch 2.6.0+cu124** (driver is CUDA 12.4 — must be cu124, NOT cu130), transformers 5.11, datasets 5.0.
-- **Model:** `nvidia/Nemotron-Labs-Diffusion-8B`, cached at `/eic/data/n41/nemotron-diff/hf_cache` (HF_HOME set by env.sh). Config: hidden 4096, 34 layers, 32 q-heads / 8 kv-heads, head_dim 128, intermediate_size 14336, vocab 131072, block_size 32, `dlm_paradigm=bidirectional`, `attn_implementation=sdpa`. **MLP module path on the loaded model: `model.encoder.layers[i].mlp`** (attention: `...self_attn`). Official modeling: `…/hf_cache/hub/models--nvidia--Nemotron-Labs-Diffusion-8B/snapshots/16c67f0560b912e93e0cabb6e0c4f5c3086d95fc/modeling_ministral.py` (+ modeling_nemotron_labs_diffusion.py).
-- **Hardware:** 8× RTX A5000 (23 GB each). 8B bf16 ≈ 16 GB → fits one GPU.
-- **GOTCHAS:** (a) `git commit --no-verify` ALWAYS (a commit-verify hook hangs). (b) CPU tests: `CUDA_VISIBLE_DEVICES="" "$ENV_PREFIX/bin/python" -m pytest tests/ -v` (56 pass). (c) home dir is tiny — everything caches on /eic/data/n41. (d) `kill` needed explicit user permission this session.
-- **Results dir:** `/eic/data/n41/nemotron-diff/results/` (gsm8k_*.json + .log).
-- **Reference repo (the original):** `/research/data/transfer/data/n41/Sparse-dLLM` (branch `batch-scalling-column`). Key file `sparse_modeling.py`: attention adaptive `sparse_dynamic_ratio_forward` L929-1021; MLP `Fast_dLLM_QwenMLP.sparse_static_forward` L307-406; decoder MLP-ratio feed L1626-1644.
+- **Branch:** `worktree-sparse-attn-port` (LOCAL only; **never pushed**). `origin` = NVlabs upstream
+  — do NOT push without explicit OK.
+- **Revert tag:** `drift-deferred-v1` (commit `7039e98`) = deferred-drift-only, before reactive added.
+- **Python interpreter (LIVE this session):** `/eic/data/n41/conda-envs/agentic-bench/bin/python`
+  (Python 3.11, torch cu124, transformers newer, **datasets 4.8.5**). NOTE: an OLDER memory/rollover
+  referenced `/eic/data/n41/nemotron-diff/envs/diff` with `ENV_PREFIX` — that is a *different,
+  stale* env; **agentic-bench is the one actually used now.**
+- **Env redirect (MANDATORY — home is FULL):** `source /eic/data/n41/env.sh` before every run.
+  Home `/nethome/n41` is **100% full (51G/51G, 0 free)**, so all caches/models/tmp MUST go to
+  `/eic`. `env.sh` exports HF_HOME=`/eic/data/n41/nemotron-diff/hf_cache`, HUGGINGFACE_HUB_CACHE,
+  HF_DATASETS_CACHE, XDG_CACHE_HOME, PIP_CACHE_DIR, UV_CACHE_DIR, CONDA_PKGS_DIRS, CONDA_ENVS_DIRS,
+  TORCH_HOME, TORCH_EXTENSIONS_DIR, TRITON_CACHE_DIR, TMPDIR/TEMP/TMP, MPLCONFIGDIR — all under /eic.
+  The **user maintains `env.sh`**; do NOT edit `~/.bashrc` or any system/login file, and do NOT
+  `rm` home contents (see [[env-redirect-preference]] memory).
+  - **env.sh do-NOT-set gotchas:** never set `TRANSFORMERS_CACHE` (newer transformers mis-resolves
+    it vs HF_HOME/hub) or `HF_HUB_OFFLINE=1` (datasets≥4.8 raises before falling back to local
+    cache). HF_HOME + HUGGINGFACE_HUB_CACHE are sufficient.
+- **Model:** `nvidia/Nemotron-Labs-Diffusion-8B`, cached at `/eic/data/n41/nemotron-diff/hf_cache`.
+  Dims: hidden 4096, 34 layers, 32 q-heads / 8 kv-heads, head_dim 128, intermediate 14336, vocab
+  131072, block_size 32, `dlm_paradigm=bidirectional`, `attn_implementation=sdpa`. **MLP module path
+  on the loaded model: `model.encoder.layers[i].mlp`** (attention: `…self_attn`).
+- **Hardware:** 8× RTX A5000 (**23 GB** each). 8B in bf16 ≈ 16-18 GB → fits one GPU; fp32 ≈ 32 GB →
+  **OOMs** (see §10 fix).
+- **GOTCHAS (all load-bearing):**
+  - (a) `git commit --no-verify` ALWAYS (a commit-verify hook hangs).
+  - (b) CPU tests: `source /eic/data/n41/env.sh && CUDA_VISIBLE_DEVICES="" /eic/data/n41/conda-envs/agentic-bench/bin/python -m pytest tests/ -m "not gpu" -q` → **63 pass, 1 gpu deselected**.
+  - (c) To run `scripts/flop_analysis.py` directly, set **`PYTHONPATH=<repo-root>`** (the script
+    lives in `scripts/`, so `import sparse_port` fails otherwise). `evaluate.py` is at the root so
+    it doesn't need this.
+  - (d) Model load MUST use `from_pretrained(..., torch_dtype=dtype).to(device)` (native bf16), NOT
+    `.to(device).to(dtype)` (fp32→OOM on 23 GB). Both `loader.py` and `evaluate.py` fixed.
+- **Reference repo (the original):** `/research/data/transfer/data/n41/Sparse-dLLM` (branch
+  `batch-scalling-column`). Key file `sparse_modeling.py`: attention adaptive
+  `sparse_dynamic_ratio_forward` L929-1021; MLP `Fast_dLLM_QwenMLP.sparse_static_forward` L307-406;
+  decoder MLP-ratio feed L1626-1644.
 
-### Run examples
+### Run examples (all prefixed with the env source)
 ```bash
-source /eic/data/n41/nemotron-diff/env.sh
-cd /research/.../worktrees/sparse-attn-port
-# dense baseline
-CUDA_VISIBLE_DEVICES=0 "$ENV_PREFIX/bin/python" evaluate.py --mode dlm --tasks gsm8k --limit 250 --block-length 8 --max-new-tokens 512
-# attention-adaptive + MLP delta-cache (deferred), the recommended sparse config
-CUDA_VISIBLE_DEVICES=0 "$ENV_PREFIX/bin/python" evaluate.py --sparse --keep-ratio -1 --dynamic --tau 0.9 --mlp-sparse --tasks gsm8k --limit 250 --block-length 8 --max-new-tokens 512 --threshold 0.9
-# add --reactive-drift for the Sparse-dLLM same-step method; --base-ratio X to move the adaptive center; --sparse-batch --batch-size N for batched
-# FLOP analysis: PYTHONPATH=$PWD "$ENV_PREFIX/bin/python" scripts/flop_analysis.py --adaptive-mlp-analysis   (also --mlp-analysis, default attention)
+source /eic/data/n41/env.sh
+PY=/eic/data/n41/conda-envs/agentic-bench/bin/python
+cd /research/data/transfer/data/n41/Nemotron-Labs-Diffusion/.claude/worktrees/sparse-attn-port
+# dense baseline (250 gsm8k)
+CUDA_VISIBLE_DEVICES=0 $PY evaluate.py --mode dlm --tasks gsm8k --limit 250 --block-length 8 --max-new-tokens 512
+# best sparse config (attention adaptive + reactive drift + adaptive delta-cache MLP)
+CUDA_VISIBLE_DEVICES=0 $PY evaluate.py --tasks gsm8k --limit 250 --sparse --keep-ratio -1 --dynamic --base-ratio 0.5 --tau 0.9 --mlp-sparse --reactive-drift --block-length 8 --threshold 0.9
+#   add: --sparse-batch --batch-size N   for batched decode
+# FLOP analyses (NOTE the PYTHONPATH):
+PYTHONPATH=$PWD CUDA_VISIBLE_DEVICES=0 $PY scripts/flop_analysis.py --adaptive-mlp-analysis
+PYTHONPATH=$PWD CUDA_VISIBLE_DEVICES=0 $PY scripts/flop_analysis.py --erosion-analysis --erosion-batches 1,2,4 --limit 32 --max-new-tokens 512 --block-length 8 --threshold 0.9 --erosion-out docs/batch_scaling_erosion_flop.md
 ```
 
 ---
 
-## 2. Code layout (`sparse_port/` package — all new code)
-- `config.py` — `SparseConfig` dataclass. Fields: `enabled, keep_ratio(-1=adaptive), per_head, pool_kernel_size, fixed_update, dynamic, tau, dynamic_scheme(h_verify|v_verify), base_ratio, batched, mlp_sparse, mlp_keep_ratio, reactive_drift`. `.adaptive` property = `keep_ratio==-1 or dynamic`.
-- `selection.py` — `head_importance`, `_select_indices`, `sparse_topk_filtering` (batch-consensus `.mean(0)`), `sparse_topk_filtering_batched` (per-sequence, NO consensus).
-- `adaptive.py` — `cosine_drift`, `adaptive_keep_ratio` (scalar) + `cosine_drift_batched`, `adaptive_keep_ratio_batched` (per-row). Formula: `progress=(sim-tau)/(1-tau+1e-9); kr=clamp(base*(1.5-progress),0.1,1.0); force=sim<tau`.
-- `cache.py` — `SparseKVCache` (replace-not-append per-layer KV store) + `compact_rows` + `.compact(keep_mask)`.
-- `context.py` — `SparseContext`: cache_state(0/1/2), sparse_cache, dynamic_ref[L], last_keep_ratio[L], force_dense, layer_cache_state[L] (reactive), key_pad_mask, sparse_pad[L], mlp_idx[L]/mlp_stale_act[L]/mlp_out_cache[L]. `reset_block()` (per block), `compact(keep_mask)`.
-- `attention.py` — `sparse_attention_forward` (bound onto Ministral3Attention). `_project_qkv`, `_read_prefix`, `_drift_metric`, `_additive_bias`, `_attend`, `_reactive_drift_step`.
-- `mlp.py` — `mlp_neuron_importance`, `mlp_topk_indices`, `sparse_mlp_forward` (bound onto Ministral3MLP).
-- `patch.py` — `apply_sparse_patch(model,cfg)`/`remove_sparse_patch(model)` (monkeypatch attn + MLP, attach shared ctx).
-- `generate.py` — `sparse_generate(model, prompt_ids, cfg, ...)` (block-diffusion driver reproducing official generate; `@torch.no_grad()`).
-- `loader.py` — `load_model`, `tiny_model` (fp32 CPU tiny model for fast deterministic tests).
-- `evaluate.py` (modified) — flags: `--sparse --keep-ratio --tau --fixed-update --dynamic --base-ratio --per-head/--no-per-head --pool-kernel-size --sparse-batch --batch-size --mlp-sparse --mlp-keep-ratio --reactive-drift`. (Also fixed `gsm8k`→`openai/gsm8k` for datasets 5.0.)
-- `scripts/flop_analysis.py` — instrumented FLOP measurement (`--mlp-analysis`, `--adaptive-mlp-analysis`).
-- Tests: `tests/test_*.py` (selection, adaptive, cache, attention_parity, generate, batched_selection, batched_drift, compaction, eval_flags, mlp, reactive_drift, batched_eval). **56 pass.**
-- Docs: `docs/superpowers/plans/{2026-06-11-sparse-attention-port.md, 2026-06-12-mlp-delta-sparsity.md}`, `docs/{flop_analysis.md, flop_analysis_mlp.md, flop_analysis_adaptive.md, mlp_skew.md, mlp_results.md, drift_design.md}`, this file.
+## 2. Code layout (`sparse_port/` package + `scripts/` + tests)
+- `config.py` — `SparseConfig`: `enabled, keep_ratio(-1=adaptive), per_head, pool_kernel_size,
+  fixed_update, dynamic, tau, dynamic_scheme(h_verify|v_verify), base_ratio, batched, mlp_sparse,
+  mlp_keep_ratio, reactive_drift`. `.adaptive` = `keep_ratio==-1 or dynamic`.
+- `selection.py` — `head_importance`, `_select_indices`, `sparse_topk_filtering` (batch-consensus
+  `.mean(0)`), `sparse_topk_filtering_batched` (per-sequence, NO consensus; rectangular
+  `[B,Hkv,keep_num]`, single scalar `keep_num`).
+- `adaptive.py` — `cosine_drift`/`adaptive_keep_ratio` (scalar) + `cosine_drift_batched`/
+  `adaptive_keep_ratio_batched` (per-row `[B]`). Formula:
+  `progress=(sim-tau)/(1-tau+1e-9); kr=clamp(base*(1.5-progress),0.1,1.0); force=sim<tau`.
+- `cache.py` — `SparseKVCache` (replace-not-append per-layer KV) + `compact_rows` + `.compact()`.
+- `context.py` — `SparseContext`: cache_state(0/1/2), sparse_cache, dynamic_ref[L],
+  last_keep_ratio[L], force_dense, layer_cache_state[L] (reactive), key_pad_mask, sparse_pad[L],
+  mlp_idx[L]/mlp_stale_act[L]/mlp_out_cache[L], **last_kr_vec[L]/last_force_vec[L]** (NEW this
+  session — per-row `[B]` drift vectors, instrumentation-only, stashed by attention, read by
+  flop_analysis; cleared in reset_block, compacted in compact). `reset_block()`, `compact(mask)`.
+- `attention.py` — `sparse_attention_forward` (+ `_project_qkv`, `_read_prefix`, `_drift_metric`,
+  `_additive_bias`, `_attend`, `_reactive_drift_step`). Batched drift branches stash `last_kr_vec`/
+  `last_force_vec` then collapse via `kr.max()`/`force.any()` (§6).
+- `mlp.py` — `mlp_neuron_importance` (`.mean(0,1)` ⇒ batch-shared **consensus** neuron set),
+  `mlp_topk_indices`, `sparse_mlp_forward`.
+- `patch.py` — `apply_sparse_patch`/`remove_sparse_patch` (monkeypatch attn+MLP, attach shared ctx).
+- `generate.py` — `sparse_generate(model, prompt_ids, cfg, …, attention_mask=)` (block-diffusion
+  driver; `@torch.no_grad()`; `attention_mask` = left-padded batched support).
+- `loader.py` — `load_model` (native bf16, fixed), `tiny_model` (fp32 CPU, for tests).
+- `evaluate.py` (modified) — flags `--sparse --keep-ratio --tau --fixed-update --dynamic
+  --base-ratio --per-head/--no-per-head --pool-kernel-size --sparse-batch --batch-size --mlp-sparse
+  --mlp-keep-ratio --reactive-drift`; `--mode` (default `dlm`), `--tasks` (default `gsm8k`);
+  `gsm8k`→`openai/gsm8k`; native-bf16 load fix.
+- `scripts/flop_analysis.py` — instrumented FLOP. Modes `--mlp-analysis`, `--adaptive-mlp-analysis`,
+  **`--erosion-analysis`** (NEW; `--erosion-batches`, `--erosion-out`). NEW: `Accum` divergence/
+  keep_num fields (`div_steps, force_vote_hist, kr_spread_sum, attn_keep_sum/calls`) + accessors
+  (`record_divergence, avg_kr_spread, avg_attn_keep`); `run_config_batched`; `build_erosion_config`;
+  `render_erosion_table`; `erosion_main`.
+- Tests: `tests/test_*.py` (selection, adaptive, cache, attention_parity, generate,
+  batched_selection, batched_drift, compaction, eval_flags, mlp, reactive_drift, batched_eval,
+  **test_flop_erosion**). **63 CPU pass + 1 gpu** (`test_run_config_batched_populates_divergence`,
+  needs a GPU + `HF_HOME`).
 
 ---
 
 ## 3. Mechanism — Attention column sparsity
-Prunes the **committed KV prefix** (`past_key_values.layers[L].keys/.values`) that the inner
-denoise step re-attends every step (official read L160-162). `cache_state`: 0=dense passthrough
-(delegates to `_orig_forward`, bit-identical), 1=FILTER (dense output + build sparse prefix:
-score current-block query·prefix-key, top-`keep_ratio` columns per GQA kv-head, store), 2=SPARSE
-(attend current block to `cat(sparse_prefix, current_block_kv)`, `mask=None` bidirectional). Llama-4
-q-scaling applied before importance. **keep=1.0 ⇒ exact dense (token-for-token).**
-**Batched (Phase 2):** `sparse_topk_filtering_batched` gives per-sequence `keep_indices [B,Hkv,keep_num]`
-(rectangular; SDPA handles per-row differing key SETS). Left-pad + additive pad-bias mask
-(`key_pad_mask`, `sparse_pad`) so pad KV columns aren't attended. **Attention scales to batch
-cleanly — each query row attends only its own keep_num keys, independent of other rows ⇒ NO union
-erosion at the attention level.**
+Prunes the **committed KV prefix** (`past_key_values.layers[L].keys/.values`) re-attended every
+denoise step. `cache_state`: 0=dense passthrough (`_orig_forward`, bit-identical), 1=FILTER (dense
+out + build sparse prefix: score current-block query·prefix-key, top-`keep_ratio` columns per GQA
+kv-head, store), 2=SPARSE (attend current block to `cat(sparse_prefix, current_kv)`, `mask=None`
+bidirectional). Llama-4 q-scaling before importance. **keep=1.0 ⇒ exact dense.**
+**Batched:** `sparse_topk_filtering_batched` → per-sequence `keep_indices [B,Hkv,keep_num]`
+(rectangular; SDPA handles per-row differing key SETS, but **uniform keep_num** — see §6).
+Left-pad + additive pad-bias (`key_pad_mask`, `sparse_pad`) so pad KV isn't attended. Each query row
+attends only its own keys ⇒ **per-row independent (quality-wise)**.
 
 ## 4. Mechanism — MLP delta-cache (Chipmunk-style)
-SwiGLU `h = silu(gate(x))*up(x)` ∈ R^14336. FILTER (cs1): full `out=down(h)`; pick top-k neurons by
-`|h|·‖down_col‖`; cache `idx`, `stale_act=h[...,idx]`, `out_full`. SPARSE (cs2): recompute only kept
-neurons → `out = out_cached + down_idx(act_sparse − stale_act)`. Identity: dropped neurons keep
-their FROZEN filter-time contribution; only kept neurons update ⇒ error = drift of dropped neurons
-since last refresh. **keep=1.0 ⇒ exact dense.** **The MLP follows attention's per-step adaptive
-keep_ratio** (`ctx.last_keep_ratio[L]`, fallback base_ratio) in adaptive mode — NOT a fixed
-`mlp_keep_ratio` (that only applies in static mode). Mirrors Sparse-dLLM decoder L1626-1644.
+SwiGLU `h=silu(gate(x))*up(x) ∈ R^14336`. FILTER (cs1): full `out=down(h)`; pick top-k neurons by
+`|h|·‖down_col‖`; cache `idx`, `stale_act=h[…,idx]`, `out_full`. SPARSE (cs2): recompute only kept
+neurons → `out = out_cached + down_idx(act_sparse − stale_act)`. Dropped neurons keep their FROZEN
+filter-time value (error = their drift since refresh). **keep=1.0 ⇒ exact dense.** In adaptive mode
+the MLP follows **attention's per-step `last_keep_ratio[L]`** (fallback base_ratio), NOT a fixed
+`mlp_keep_ratio` (static-mode only). **Batched: `mlp_neuron_importance.mean(0,1)` ⇒ ONE batch-shared
+consensus neuron set** (per-row out_cache/stale_act still freeze independently). So MLP FLOP is
+**flat-by-construction** in batch — it never takes a per-seq union (this refuted an earlier
+assumption; §8).
 
-## 5. Drift gating — deferred vs reactive (flag `reactive_drift`, default False)
-Same adaptive formula; differ in timing. **Deferred (default):** sim+ratio computed in the SPARSE
-branch, applied at the NEXT filter (1-step lag); drift sets `force_dense` → next step becomes filter.
-**Reactive (`reactive_drift=True`, Sparse-dLLM faithful, `sparse_dynamic_ratio_forward`):** sim+ratio
-computed at the TOP of every attention step; drift forces THIS step dense (`cache_state→1`), ref
-refreshed same-step. Per-layer `layer_cache_state[L]` shares the decision with the same-layer MLP.
+## 5. Drift gating — deferred vs reactive (`reactive_drift`, default False)
+Same adaptive formula; differ in timing. **Deferred:** sim+ratio computed in the SPARSE branch,
+applied at the NEXT filter (1-step lag). **Reactive (Sparse-dLLM faithful):** sim+ratio at the TOP of
+every step; drift forces THIS step dense same-step; per-layer `layer_cache_state[L]` shares the
+decision with the same-layer MLP. Accuracy difference is within sampling noise (§7); the batch-scaling
+study used **reactive** (the faithful/recommended method).
+
+## 6. Mechanism — the batched `kr.max()` / `force.any()` collapse (the erosion lever)
+In batched mode each layer computes **per-row** drift → per-row keep ratio `kr [B]` and force-dense
+vote `force [B]` (`cosine_drift_batched`/`adaptive_keep_ratio_batched`). But the sparse cache is a
+**rectangular tensor** needing ONE `keep_num` for the whole batch, and there is ONE shared
+`cache_state`. So the per-row decisions are collapsed by two `max`-style reductions:
+- **`kr.max()`** (`attention.py` reactive `_reactive_drift_step` + deferred SPARSE branch):
+  `keep_num = round(prefix_len · kr.max())`. "Keep the MOST columns any row asks for, so no row is
+  under-served." ⇒ one high-drift row (kr→1.0) forces the whole batch toward dense.
+- **`force.any()`**: any row drifting below τ forces a whole-batch dense refresh.
+Both are deliberate **over-serve** choices (correctness-conservative; rectangular-tensor /
+shared-cache_state constraint). **They are the entire reason batching erodes the FLOP saving** (§8).
+The instrumentation stashes the pre-collapse `kr`/`force` vectors (`last_kr_vec`/`last_force_vec`) so
+the study could measure the divergence directly.
 
 ---
 
-## 6. RESULTS (all GSM8K, block_length=8, threshold=0.9, max_new_tokens=512, bf16, 1× A5000)
-
-### Accuracy
-| run (samples) | config | accuracy |
+## 7. RESULTS — batch=1 port (gsm8k, block 8, threshold 0.9, max_new_tokens 512, bf16, 1 GPU)
+### Accuracy (representative)
+| run | config | accuracy |
 |---|---|---|
-| 200 | dense | 91.5% |
-| 200 | attention-only, keep 0.5 | 90.5% |
-| 200 | attention-only adaptive (tau0.9) | 90.5% |
-| 200 | attention-adaptive + sparse_generate control keep=1.0 | 91.5% (== dense, validates driver) |
-| 200 | MLP fixed keep 0.5 / 0.7 / 1.0 (superseded by adaptive-MLP) | 90.5 / 90.5 (t=0.9) ; earlier fixed 91.5 / 89.5 / 92.5 |
-| 200 | adaptive-MLP deferred base0.5 / base0.7 | 91.0 / 89.5 |
-| 200 | adaptive-MLP reactive base0.5 / base0.7 | 91.5 / 90.5 |
-| **250** | **dense** | **91.60%** |
-| **250** | **deferred adaptive-MLP (base0.5)** | **91.20%** |
-| **250** | **reactive adaptive-MLP (base0.5)** | **90.40%** |
-| 200 | batched bs=8 attention(+MLP) | == bs=1 accuracy, ~3.1× wall-clock vs bs=1 |
+| 250 | dense | 91.60% |
+| 250 | deferred adaptive-MLP (base0.5) | 91.20% |
+| 250 | reactive adaptive-MLP (base0.5) | 90.40% (n=250) / **91.20% (re-measured this session, batched B=1)** |
+| 200 | dense / attn-only / keep=1.0 control | 91.5 / 90.5 / 91.5 |
+→ All within ~1 pt of dense. **deferred-vs-reactive is within sampling noise** (ordering flipped
+between n=200 and n=250). No reliable accuracy advantage either way.
 
-→ All within ~1 pt of dense. **deferred-vs-reactive accuracy difference is within sampling noise**
-(reactive won at n=200, deferred won at n=250 — ordering flipped). No reliable accuracy advantage.
-
-### FLOP reduction (matmul-only, total-model; measured by instrumentation, avg kv_len≈162-205 where MLP≈80% of FLOPs, QKV+out≈19%, attn-kv-term≈0.6-0.76%)
-| approach | realized MLP-matmul cut | avg MLP keep frac | %SPARSE steps | TOTAL-model FLOP cut |
+### FLOP reduction (matmul-only, total-model; MLP≈80% of FLOPs, QKV+out≈19%, attn-kv-term≈0.6-0.76%)
+| approach | realized MLP cut | avg MLP keep | %SPARSE | TOTAL FLOP cut |
 |---|---|---|---|---|
-| attention-only (adaptive) | — | — | — | **~0.14%** |
+| attention-only (adaptive) | — | — | — | ~0.14% |
 | deferred adaptive-MLP | 26.1% | 0.55 | 58% | **~21.1%** |
-| reactive adaptive-MLP | 19.8% | 0.61 | 50% | **~16.0%** |
-| (fixed MLP keep 0.5 / 0.7) | 26.3 / 16.0% | — | — | ~21.3 / ~13.0% |
-- `avg MLP keep frac` = mean over all SPARSE delta-path calls of (kept-neuron count k / 14336), k read from `ctx.mlp_idx[L]`. >0.5 because the adaptive formula bumps the ratio up under drift.
-- Realized ≪ nominal because ~50-58% of denoise MLP steps are full-dense FILTER refreshes.
-- deferred saves more FLOPs than reactive (refreshes less often → keeps fewer neurons, more sparse steps).
+| reactive adaptive-MLP | 19.8% | 0.61 | 50% | ~16.0% |
+Realized ≪ nominal because ~50-58% of denoise MLP steps are full-dense FILTER refreshes.
 
-### Throughput — TPS (wall-clock tokens/sec, 250-sample, bs=1, 1× A5000)
-| config | TPS (tok/s) | s/problem | TPF (tok/forward) | vs dense |
-|---|---|---|---|---|
-| dense | 44.74 | 5.44 | 1.64 | 1.0× |
-| deferred adaptive-MLP | 23.92 | 9.25 | 1.51 | **0.53× (1.9× SLOWER)** |
-| reactive adaptive-MLP | 23.93 | 9.71 | 1.57 | 0.53× |
-→ **Sparse is ~1.9× slower in wall-clock** despite ~21% fewer FLOPs: `weight[idx]` gather + sliced
-GEMM can't use dense cuBLAS; FILTER steps run full MLP + top-k/cache overhead; per-layer Python
-gather overhead. **FLOP reduction ≠ speed without a fused sparse-MLP kernel.** (TPF = diffusion
-parallelism, ~flat; TPS = real speed, worse.)
+### Throughput (250-sample, bs=1) — NO wall-clock win
+| config | TPS tok/s | TPF | vs dense |
+|---|---|---|---|
+| dense | 44.74 | 1.64 | 1.0× |
+| sparse (deferred/reactive) | ~23.9 | ~1.5 | **0.53× (1.9× SLOWER)** |
+`weight[idx]` gather + sliced GEMM can't use dense cuBLAS; FILTER overhead. **FLOP cut ≠ speed
+without a fused sparse-MLP kernel.**
 
 ---
 
-## 7. MLP skew probe (docs/mlp_skew.md)
-Nemotron SwiGLU MLP is FLAT: ~85% of neurons needed for 90% of output mass (72% for 80%) — flatter
-than Qwen SwiGLU (69%/80%), nowhere near ReLU (~26%). Naive neuron-drop would be lossy; the
-**delta-cache is what makes pruning accuracy-neutral** (freeze, don't zero). Layers roughly uniform;
-only last 2 layers notably more prunable.
+## 8. RESULTS — batch-scaling FLOP-erosion study (2026-06-13, COMPLETE)
+Writeup `docs/batch_scaling_erosion.md`; raw `docs/batch_scaling_erosion_flop.md`; spec
+`docs/superpowers/specs/2026-06-13-batch-scaling-erosion-design.md`; plan
+`docs/superpowers/plans/2026-06-13-batch-scaling-erosion.md`. Config: adaptive τ=0.9 base0.5 +
+reactive drift + adaptive delta-cache MLP. FLOP/structural on 32 random gsm8k problems; accuracy 250.
 
-## 8. Bugs found & fixed (so they're not reintroduced)
-1. **Prefix-pruning bug** (e63cc6d): originally pruned the *current block* not the committed prefix; SPARSE dropped the prefix entirely. Parity tests missed it (keep=1.0+fixed_update=1 = all FILTER). Fixed; added a SPARSE-path keep=1.0 parity test (fixed_update=2).
-2. **OOM** (cc64f56): `sparse_generate` lacked `@torch.no_grad()` → autograd graph over ~256 forwards OOM'd. Fixed.
-3. **Batched bugs** (c482cdb): official early-stop used `.any()` → one finished row abandoned others' masked blocks (→ `.all()`); eval now truncates each row at first EOS before scoring.
-4. **Stale `layer_cache_state`** (789a025): reactive+MLP ran the delta path on the post-block dense refresh (cache_state=0) using a stale per-layer state → corrupted KV cache. Fixed: MLP runs dense when `ctx.cache_state==0`.
-5. **MLP used fixed ratio** (fe7b86f): originally `cfg.mlp_keep_ratio` always; corrected so adaptive mode follows attention's per-step `last_keep_ratio[L]` (matches Sparse-dLLM).
+| batch | %SPARSE | attn ratio | MLP ratio | **total reduction** | avg attn keep_num | avg MLP keep | kr_spread | force-vote hist | accuracy | TPF |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 75.0 | 0.731 | 0.810 | **15.5%** | 130.0 | 0.593 | 0.000 | {0:1753,1:91} | 91.20% | 1.56 |
+| 2 | 77.1 | 0.852 | 0.936 | **5.3%** | 209.6 | 0.804 | 0.105 | {0:1122,1:440,2:13} | 91.20% | 2.19 |
+| 4 | 79.5 | 0.882 | 0.974 | **2.2%** | 238.8 | 0.886 | 0.203 | {0:605,1:293,2:119,3:112,4:4} | 90.80% | 3.31 |
 
----
+**Findings:**
+- **Accuracy batch-invariant (~91%)** — consensus-MLP + per-row-attn + delta-cache holds quality.
+- **FLOP saving collapses 15.5%→5.3%→2.2%** (~7× loss B=1→4).
+- **Dominant driver = `kr.max()` keep-inflation (driver b), NOT `force.any()` refresh (driver a).**
+  Keep metrics inflate toward dense (attn keep 130→239, MLP keep 0.59→0.89, kr_spread 0→0.20) while
+  **%SPARSE *rose*** (75→79.5) — so refresh frequency did NOT reduce the sparse fraction. Divergence
+  is real (force-vote share with ≥1 row forcing dense: 4.9%→28.8%→46.6%) but its FLOP impact is
+  swamped by keep-inflation.
+- **Throughput climbs anyway:** TPF 1.56→2.19→3.31 (~2.1× at B=4; avg_nfe 147.7→72.4) — batched
+  forwards amortize, orthogonal to the sparsity FLOP benefit.
 
-## 9. Batch-size scaling & FLOP erosion — COMPLETE (2026-06-13)
-Full writeup: `docs/batch_scaling_erosion.md`. Spec/plan:
-`docs/superpowers/specs/2026-06-13-batch-scaling-erosion-design.md`,
-`docs/superpowers/plans/2026-06-13-batch-scaling-erosion.md`. Tooling:
-`scripts/flop_analysis.py --erosion-analysis`; raw FLOP table `docs/batch_scaling_erosion_flop.md`.
+**Attention vs MLP:** attention erodes mildly (0.731→0.882) and *could* be fixed per-row (varlen),
+but is <1% of FLOPs. MLP erodes severely (0.810→0.974), is ~80% of FLOPs, and **cannot** be fixed
+per-row (shared gate/up/down weights force a consensus set; per-row would mean union→dense or per-row
+GEMVs that kill the batched GEMM). So the fixable part doesn't matter and the part that matters isn't
+fixable per-row.
 
-**Corrected mental model (the old brainstorm framing here was WRONG and the code/measurement
-refuted it):** the batched MLP does NOT take a per-seq union — `mlp_neuron_importance.mean(0,1)` is
-already a batch-shared CONSENSUS set, so MLP FLOP is flat-by-construction, not union-growing. The
-real erosion is two `max`-style collapses of the per-row drift decision: **(a) `force.any()`** (any
-row drifts → whole-batch dense refresh) and **(b) `kr.max()`** (per-row keep ratios collapse to the
-max so no row is under-served).
+**Conclusion / go-no-go: per-row varlen attention = NO-GO** for total FLOP. The delta cache keeps
+accuracy flat but can't keep FLOP cheap once the consensus keep-fraction inflates.
 
-**Measured result (config: adaptive τ=0.9 base0.5 + reactive drift + adaptive delta-cache MLP):**
-- **Accuracy batch-invariant:** B=1/2/4 = 91.2% / 91.2% / 90.8% (gsm8k, 250). Consensus-MLP +
-  per-row-attn holds quality at B>1.
-- **FLOP reduction erodes hard:** total-model matmul reduction **15.5% → 5.3% → 2.2%** (B=1/2/4).
-- **Dominant driver = (b) `kr.max()` keep-inflation, NOT (a) refresh.** avg attn keep_num
-  130→209.6→238.8; avg MLP keep frac 0.593→0.804→0.886; kr_spread 0→0.105→0.203. Meanwhile %SPARSE
-  *rose* (75→79.5), so refresh frequency (driver a) did NOT reduce sparse-step fraction — driver a's
-  divergence is real (force-vote: 4.9%→28.8%→46.6% of steps have ≥1 row forcing dense) but its FLOP
-  impact is swamped by keep-inflation.
-- **Throughput (TPF) still climbs:** 1.56→2.19→3.31 (≈2.1× at B=4) — batched forwards amortize;
-  orthogonal to the column-sparsity FLOP benefit.
-
-**Conclusion / go-no-go:** per-row varlen attention is **NOT worth it** for total FLOP (attention
-kv-term is <1% of model FLOPs; the erosion that matters is the MLP, ~80%, and MLP erosion is
-*fundamental* — shared weights force a consensus keep-set that `kr.max()` inflates toward dense). The
-delta cache keeps accuracy flat but cannot keep FLOP cheap once the consensus keep-fraction inflates.
-
-**Follow-ups (cheap→expensive, NOT yet done):** (1) relax `kr.max()` → `kr.mean()`/percentile (≈1-line
-knob; recovers FLOP at B>1, accuracy cost bounded by delta cache — highest-leverage cheap experiment);
-(2) quorum refresh (`force` only if ≥k rows drift) instead of `force.any()`; (3) sequence bucketing by
-drift similarity to keep per-batch divergence low; (4) else treat delta-cache FLOP saving as a batch≈1
-feature and take batched throughput (TPF) as the separate B>1 win.
-
-**Code added this study (all merged):** per-row `last_kr_vec`/`last_force_vec` stash in
-`context.py`+`attention.py` (instrumentation, no behavior change); divergence/keep_num accumulators +
-`run_config_batched` + `--erosion-analysis` mode in `scripts/flop_analysis.py`; OOM fix (native bf16
-load) in `sparse_port/loader.py` and `evaluate.py`. Tests in `tests/test_flop_erosion.py`.
+**Study commits (all merged, in order):** `cd19982` (drift-vector stash), `203eb19`+`3b10e46`
+(divergence/keep_num accumulators + fixes), `1568065` (run_config_batched + loader OOM fix),
+`c9906d9` (test hygiene), `72babf0`+`2937845` (--erosion-analysis mode + refactor), `2eaf5ca`
+(evaluate.py OOM fix), `9ae9653` (results docs), `effc983` (divergence one-step-lag comment fix).
+Spec/plan: `8ab41dd`, `42222c1`, `f9e2165`. Final whole-impl review verdict = **SHIP** (reproduced
+the headline numbers, accounting batch-invariant by construction).
 
 ---
 
-## 10. Status of background work
-Nothing running (all GPUs idle). Branch kept local, all committed. Full CPU suite green (incl. new
-`test_flop_erosion.py`). The deferred method is still the default (`reactive_drift=False`); reactive
-behind the flag; revert tag `drift-deferred-v1`. **Env:** caches/models/tmp redirected to /eic via
-`/eic/data/n41/env.sh` (home fs is full at 51G/51G — `~/.bashrc` auto-source could NOT be added,
-pending home space; source it manually before runs). GPU runs need `PYTHONPATH=<repo-root>` for
-`scripts/flop_analysis.py` (it lives in scripts/, not the root).
+## 9. MLP skew probe (docs/mlp_skew.md)
+Nemotron SwiGLU MLP is FLAT: ~85% of neurons for 90% of output mass (72% for 80%) — flatter than
+Qwen (69%/80%), far from ReLU (~26%). Naive neuron-drop would be lossy; the **delta-cache (freeze,
+don't zero) is what makes pruning accuracy-neutral.** Layers roughly uniform; only last 2 notably
+more prunable.
+
+## 10. Bugs / fixes (so they're not reintroduced)
+Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_grad()` (`cc64f56`);
+3. batched early-stop `.any()`→`.all()` (`c482cdb`); 4. stale `layer_cache_state` on dense refresh
+(`789a025`); 5. MLP used fixed ratio not adaptive (`fe7b86f`). **This session:**
+6. **Model-load OOM** — `.to(device).to(dtype)` loaded fp32 (~32 GB) → OOM on 23 GB A5000s. Fixed to
+   `from_pretrained(..., torch_dtype=dtype).to(device)` in `loader.py` (`1568065`) AND `evaluate.py`
+   (`2eaf5ca`). Both yield bf16 weights; numerically equivalent.
+7. **`flop_analysis.py` ModuleNotFoundError** — running `python scripts/flop_analysis.py` puts
+   `scripts/` (not repo root) on sys.path. Fix: `PYTHONPATH=<repo-root>`.
+8. **env.sh broke HF loading** — `TRANSFORMERS_CACHE`=$HF_HOME (no /hub) mis-resolved; `HF_HUB_OFFLINE=1`
+   made datasets≥4.8 raise before local fallback. Fix: removed both from env.sh.
+9. **Divergence histogram one-step lag** — `instrumented_forward` reads `last_force_vec` BEFORE
+   `real_forward` stashes it, so the force-vote hist + kr_spread are one denoise step lagged (and the
+   final drift step of each block is never read). BENIGN: these are corroborating/distributional
+   (driver a); the load-bearing keep metrics + realized ratios are read FRESH. Comment corrected in
+   `effc983` (the earlier "never stale" comment was wrong).
+
+---
+
+## 11. Decisions & NOT-TODOs (decided-against — do NOT redo)
+- **Per-row varlen attention: NO-GO** (§8). Attention is <1% of model FLOPs; recovering it via a
+  varlen kernel is not worth the engineering. The FLOP that matters (MLP) can't be fixed this way.
+- **Do NOT push the branch** (origin = NVlabs upstream) without explicit user OK. It's local.
+- **Do NOT edit `~/.bashrc` / system / login files**, and do NOT `rm` home contents to free space.
+  Redirect caches/models/envs project-wide via `/eic/data/n41/env.sh` ONLY (user maintains it). See
+  [[env-redirect-preference]].
+- **MLP per-seq union selection: rejected** — it's NOT what the code does (it's consensus), and a
+  union would grow toward dense anyway. Don't "fix" the MLP to per-seq selection.
+- **Don't claim wall-clock speedup** — there is none without a fused kernel; the win is FLOP/throughput.
+- **Permissions:** only prompt for catastrophic/shared-process actions; subagents run
+  bypassPermissions. See [[permission-preferences]].
+
+## 12. Open follow-ups / ideas (NONE in progress; pick if continuing)
+1. **`kr.max()` → `kr.mean()` / percentile sweep** (≈1-line knob in attention.py reactive + deferred
+   batched branches). Highest-leverage cheap experiment: directly tames the dominant erosion driver;
+   keeps fewer columns/neurons at B>1, under-serving high-drift rows but **bounded by the delta cache**
+   for the MLP. Measure accuracy vs FLOP across B=1/2/4. *This is the recommended next step.*
+2. **Quorum refresh** — `force` only if ≥k rows drift, instead of `force.any()`. Minor here (driver a
+   is secondary) but pairs with #1.
+3. **Sequence bucketing** — batch similar-drift sequences so per-batch divergence (and `kr.max()`
+   inflation) stays low. Moderate plumbing; attacks the root cause.
+4. **Fused sparse-MLP CUDA kernel** — the only path to actual wall-clock speedup from the ~21% FLOP
+   cut (Sparse-dLLM ships one). Big lift.
+5. **Broader benchmarks** — all results are gsm8k-only; math-500 / others not run.
+6. Otherwise: treat the delta-cache FLOP saving as a **batch≈1 feature** and take batched throughput
+   (TPF) as the separate B>1 win.
+
+## 13. Cross-reference index
+**Docs (in worktree `docs/`):** `batch_scaling_erosion.md` (study writeup), `batch_scaling_erosion_flop.md`
+(raw FLOP table), `mlp_results.md`, `flop_analysis{,_mlp,_adaptive}.md`, `mlp_skew.md`, `drift_design.md`,
+`superpowers/specs/2026-06-13-batch-scaling-erosion-design.md`,
+`superpowers/plans/{2026-06-11-sparse-attention-port.md, 2026-06-12-mlp-delta-sparsity.md, 2026-06-13-batch-scaling-erosion.md}`.
+**Memory (`/nethome/n41/.claude/projects/-research-data-transfer-data-n41-Nemotron-Labs-Diffusion/memory/`):**
+`MEMORY.md` (index) → `eval-env-location.md`, `eval-results-gsm8k-200.md`, `sparse-dllm-port-project.md`,
+`mlp-delta-sparsity.md`, `batch-scaling-erosion.md`, `permission-preferences.md`,
+`env-redirect-preference.md`. **Reference:** `/research/data/transfer/data/n41/Sparse-dLLM`
+(`batch-scalling-column`, `sparse_modeling.py`).
+
+## 14. Status of background work
+Nothing running (all GPUs idle). Branch local, all committed. 63 CPU tests + 1 gpu green. Default is
+`reactive_drift=False` (deferred); reactive behind the flag; revert tag `drift-deferred-v1`. Home fs
+full (redirect via env.sh mandatory). No open implementation task; §12 #1 is the recommended optional
+next step.
