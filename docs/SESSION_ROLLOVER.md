@@ -28,7 +28,7 @@ Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
 
 **No active open implementation task.** The batch-scaling study closed with a decision (per-row
 varlen attention = NO-GO). The cheapest *optional* next experiment is the `kr.max()`→`kr.mean()`
-sweep (§12 #1). Branch is clean, 63 CPU tests green, nothing running.
+sweep (§12 #1). Branch is clean, 65 CPU tests green, nothing running.
 
 ---
 
@@ -59,7 +59,7 @@ sweep (§12 #1). Branch is clean, 63 CPU tests green, nothing running.
   **OOMs** (see §10 fix).
 - **GOTCHAS (all load-bearing):**
   - (a) `git commit --no-verify` ALWAYS (a commit-verify hook hangs).
-  - (b) CPU tests: `source /eic/data/n41/env.sh && CUDA_VISIBLE_DEVICES="" /eic/data/n41/conda-envs/agentic-bench/bin/python -m pytest tests/ -m "not gpu" -q` → **63 pass, 1 gpu deselected**.
+  - (b) CPU tests: `source /eic/data/n41/env.sh && CUDA_VISIBLE_DEVICES="" /eic/data/n41/conda-envs/agentic-bench/bin/python -m pytest tests/ -m "not gpu" -q` → **65 pass, 1 gpu deselected**.
   - (c) To run `scripts/flop_analysis.py` directly, set **`PYTHONPATH=<repo-root>`** (the script
     lives in `scripts/`, so `import sparse_port` fails otherwise). `evaluate.py` is at the root so
     it doesn't need this.
@@ -123,7 +123,7 @@ PYTHONPATH=$PWD CUDA_VISIBLE_DEVICES=0 $PY scripts/flop_analysis.py --erosion-an
   `render_erosion_table`; `erosion_main`.
 - Tests: `tests/test_*.py` (selection, adaptive, cache, attention_parity, generate,
   batched_selection, batched_drift, compaction, eval_flags, mlp, reactive_drift, batched_eval,
-  **test_flop_erosion**). **63 CPU pass + 1 gpu** (`test_run_config_batched_populates_divergence`,
+  **test_flop_erosion**). **65 CPU pass + 1 gpu** (`test_run_config_batched_populates_divergence`,
   needs a GPU + `HF_HOME`).
 
 ---
@@ -208,11 +208,16 @@ Writeup `docs/batch_scaling_erosion.md`; raw `docs/batch_scaling_erosion_flop.md
 `docs/superpowers/plans/2026-06-13-batch-scaling-erosion.md`. Config: adaptive τ=0.9 base0.5 +
 reactive drift + adaptive delta-cache MLP. FLOP/structural on 32 random gsm8k problems; accuracy 250.
 
-| batch | %SPARSE | attn ratio | MLP ratio | **total reduction** | avg attn keep_num | avg MLP keep | kr_spread | force-vote hist | accuracy | TPF |
+| batch | %SPARSE | attn ratio | MLP ratio | **total reduction** | avg attn keep_num | avg MLP keep | kr_spread | force-dense share | accuracy | TPF |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 75.0 | 0.731 | 0.810 | **15.5%** | 130.0 | 0.593 | 0.000 | {0:1753,1:91} | 91.20% | 1.56 |
-| 2 | 77.1 | 0.852 | 0.936 | **5.3%** | 209.6 | 0.804 | 0.105 | {0:1122,1:440,2:13} | 91.20% | 2.19 |
-| 4 | 79.5 | 0.882 | 0.974 | **2.2%** | 238.8 | 0.886 | 0.203 | {0:605,1:293,2:119,3:112,4:4} | 90.80% | 3.31 |
+| 1 | 75.0 | 0.731 | 0.810 | **15.5%** | 130.0 | 0.593 | 0.000 | 12.4% (n=2524) | 91.20% | 1.56 |
+| 2 | 77.1 | 0.852 | 0.936 | **5.3%** | 209.6 | 0.804 | 0.112 | 32.3% (n=2111) | 91.20% | 2.19 |
+| 4 | 79.5 | 0.882 | 0.974 | **2.2%** | 238.8 | 0.886 | 0.212 | 47.9% (n=1478) | 90.80% | 3.31 |
+
+(force-vote column = **force-dense share** = fraction of the `n` *drift-measured* steps with ≥1 row
+voting dense — over div_steps, NOT `1−%SPARSE`. Numbers regenerated 2026-06-14 after the lag fix
+§10 #9; old lagged values were 4.9/28.8/46.6% over n=1844/1575/1133. Load-bearing keep metrics
+unchanged.)
 
 **Findings:**
 - **Accuracy batch-invariant (~91%)** — consensus-MLP + per-row-attn + delta-cache holds quality.
@@ -220,8 +225,9 @@ reactive drift + adaptive delta-cache MLP. FLOP/structural on 32 random gsm8k pr
 - **Dominant driver = `kr.max()` keep-inflation (driver b), NOT `force.any()` refresh (driver a).**
   Keep metrics inflate toward dense (attn keep 130→239, MLP keep 0.59→0.89, kr_spread 0→0.20) while
   **%SPARSE *rose*** (75→79.5) — so refresh frequency did NOT reduce the sparse fraction. Divergence
-  is real (force-vote share with ≥1 row forcing dense: 4.9%→28.8%→46.6%) but its FLOP impact is
-  swamped by keep-inflation.
+  is real (force-dense share over drift-measured steps: 12.4%→32.3%→47.9%) but its FLOP impact is
+  swamped by keep-inflation. NOTE force-dense share is over div_steps, a DIFFERENT denominator than
+  %SPARSE — not `1−%SPARSE`; a vote is a per-row intent usually absorbed as a wider sparse step.
 - **Throughput climbs anyway:** TPF 1.56→2.19→3.31 (~2.1× at B=4; avg_nfe 147.7→72.4) — batched
   forwards amortize, orthogonal to the sparsity FLOP benefit.
 
@@ -260,11 +266,16 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
    `scripts/` (not repo root) on sys.path. Fix: `PYTHONPATH=<repo-root>`.
 8. **env.sh broke HF loading** — `TRANSFORMERS_CACHE`=$HF_HOME (no /hub) mis-resolved; `HF_HUB_OFFLINE=1`
    made datasets≥4.8 raise before local fallback. Fix: removed both from env.sh.
-9. **Divergence histogram one-step lag** — `instrumented_forward` reads `last_force_vec` BEFORE
-   `real_forward` stashes it, so the force-vote hist + kr_spread are one denoise step lagged (and the
-   final drift step of each block is never read). BENIGN: these are corroborating/distributional
-   (driver a); the load-bearing keep metrics + realized ratios are read FRESH. Comment corrected in
-   `effc983` (the earlier "never stale" comment was wrong).
+9. **Divergence histogram one-step lag — NOW FIXED (2026-06-14).** `instrumented_forward` used to
+   read `last_force_vec` BEFORE `real_forward` stashes it, so the force-vote hist + kr_spread were
+   one denoise step lagged AND each block's final (highest-drift) step was never read → votes biased
+   LOW. Fixed: the divergence read now happens AFTER `real_forward` (fresh, every drift step counted).
+   Numbers regenerated; force-dense share rose 4.9/28.8/46.6% → 12.4/32.3/47.9% (n grew
+   1844/1575/1133 → 2524/2111/1478). Conclusion unchanged (load-bearing keep metrics were always
+   fresh). Also added `force_dense_share()` + `div_steps` to output so the vote denominator is
+   explicit and never read as `1−%SPARSE`; regression test
+   `test_force_dense_share_over_div_steps_not_pct_sparse`. (Earlier `effc983` only corrected the
+   comment; this session actually fixes the instrumentation.)
 
 ---
 
@@ -308,7 +319,7 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
 (`batch-scalling-column`, `sparse_modeling.py`).
 
 ## 14. Status of background work
-Nothing running (all GPUs idle). Branch local, all committed. 63 CPU tests + 1 gpu green. Default is
+Nothing running (all GPUs idle). Branch local, all committed. 65 CPU tests + 1 gpu green. Default is
 `reactive_drift=False` (deferred); reactive behind the flag; revert tag `drift-deferred-v1`. Home fs
 full (redirect via env.sh mandatory). No open implementation task; §12 #1 is the recommended optional
 next step.

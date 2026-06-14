@@ -35,6 +35,26 @@ def test_accum_avg_kr_spread_empty_is_zero():
     assert acc.avg_kr_spread() == 0.0
 
 
+def test_force_dense_share_over_div_steps_not_pct_sparse():
+    """force_dense_share is a fraction of div_steps (drift-measured steps), independent
+    of the sparse/filter/dense step counts -- the two denominators must not be conflated."""
+    acc = flop_analysis.Accum()
+    # 3 of 4 drift-measured steps had >=1 row voting dense.
+    for fv, kv in [([True, False], [1.0, 0.5]), ([True, True], [1.0, 1.0]),
+                   ([False, True], [0.5, 1.0]), ([False, False], [0.5, 0.5])]:
+        acc.record_divergence(torch.tensor(fv), torch.tensor(kv))
+    assert acc.div_steps == 4
+    assert abs(acc.force_dense_share() - 75.0) < 1e-9       # 3/4 over div_steps
+    # %SPARSE uses a DIFFERENT denominator (step counters), here untouched -> 0 sparse steps.
+    acc.filter_steps = 10
+    assert acc.pct_sparse() == 0.0                          # unaffected by force votes
+    assert acc.force_dense_share() == 75.0                  # still over div_steps, not steps
+
+
+def test_force_dense_share_empty_is_zero():
+    assert flop_analysis.Accum().force_dense_share() == 0.0
+
+
 @pytest.mark.gpu
 def test_run_config_batched_populates_divergence():
     """B=2 erosion run on the real model populates the divergence accumulators sanely:
@@ -79,11 +99,16 @@ def test_render_erosion_table_has_one_row_per_batch():
     rows = [
         {"batch": 1, "pct_sparse": 60.0, "attn_ratio": 0.77, "mlp_ratio": 0.74,
          "total_reduction": 21.0, "avg_attn_keep": 90.0, "avg_mlp_keep": 0.55,
-         "avg_kr_spread": 0.0, "force_vote_hist": {0: 100}, "div_steps": 100},
+         "avg_kr_spread": 0.0, "force_vote_hist": {0: 100}, "div_steps": 100,
+         "force_dense_share": 0.0},
         {"batch": 2, "pct_sparse": 50.0, "attn_ratio": 0.80, "mlp_ratio": 0.78,
          "total_reduction": 17.0, "avg_attn_keep": 95.0, "avg_mlp_keep": 0.58,
-         "avg_kr_spread": 0.05, "force_vote_hist": {0: 60, 1: 40}, "div_steps": 100},
+         "avg_kr_spread": 0.05, "force_vote_hist": {0: 60, 1: 40}, "div_steps": 100,
+         "force_dense_share": 40.0},
     ]
     md = flop_analysis.render_erosion_table(rows)
     assert "| 1 |" in md and "| 2 |" in md
     assert "%SPARSE" in md
+    # the reframed caption must warn the two denominators are not complementary
+    assert "NOT" in md and "complementary" in md
+    assert "force-dense share" in md

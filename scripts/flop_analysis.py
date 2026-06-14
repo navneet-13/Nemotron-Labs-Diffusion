@@ -179,6 +179,16 @@ class Accum:
             return 0.0
         return self.kr_spread_sum / self.div_steps
 
+    def force_dense_share(self):
+        """Fraction of DRIFT-MEASURED steps (div_steps) with >=1 row voting dense.
+        Denominator is div_steps, NOT total_denoise_steps() -- this is a divergence
+        diagnostic over the steps that computed drift, and is deliberately NOT
+        1 - pct_sparse/100 (votes are per-row intents, not realized cache states)."""
+        if self.div_steps == 0:
+            return 0.0
+        forcing = sum(c for n, c in self.force_vote_hist.items() if n > 0)
+        return 100.0 * forcing / self.div_steps
+
     def avg_attn_keep(self):
         """Average attention keep_num over SPARSE calls — a raw sparse-prefix TOKEN
         COUNT (not a fraction; contrast avg_mlp_keep_frac which is k/I)."""
@@ -242,20 +252,6 @@ def install_instrumentation():
                             acc.filter_steps += 1
                         else:
                             acc.dense_steps += 1
-                    # batch-divergence: record per-row vectors once per forward (layer 0).
-                    # NOTE: this wrapper records BEFORE calling real_forward (which is where the
-                    # stash happens), so last_force_vec/last_kr_vec hold the PREVIOUS denoise
-                    # step's drift decision -- the divergence histogram + kr_spread are thus
-                    # one step lagged, and the final drift step of each block is never read
-                    # (reset_block clears to None; first block step has no drift ref -> skipped
-                    # by the is-not-None guard). This is acceptable: these are distributional
-                    # corroborating metrics (driver a), robust to a one-step shift. The
-                    # load-bearing keep metrics (avg_attn_keep, avg_mlp_keep_frac, the realized
-                    # ratios) are read FRESH from the current cache, NOT lagged.
-                    if self.layer_idx == 0 and ctx is not None:
-                        fv, kv = ctx.last_force_vec[0], ctx.last_kr_vec[0]
-                        if fv is not None and kv is not None:
-                            acc.record_divergence(fv, kv)
                     # attention keep_num (per SPARSE call, all layers) for avg keep.
                     # Reuse `sk` fetched above (defined whenever cache_state == 2).
                     if cache_state == 2 and sk is not None:
@@ -264,11 +260,32 @@ def install_instrumentation():
             except Exception as e:   # never let instrumentation break a run
                 sys.stderr.write(f"[instrument] {e!r}\n")
 
-        return real_forward(
+        out = real_forward(
             self, hidden_states, position_embeddings, attention_mask,
             past_key_values=past_key_values, cache_position=cache_position,
             use_cache=use_cache, **kwargs,
         )
+
+        # Batch-divergence: record THIS step's per-row drift vectors AFTER real_forward,
+        # which is where attention stashes last_force_vec/last_kr_vec (attention.py:146 /
+        # :327). Reading post-forward (not pre-forward) removes the one-step lag -- the
+        # force-vote histogram + kr_spread now reflect the current step's decision, and
+        # every block's final drift step is counted. Recorded once per forward (layer 0),
+        # denoise steps only; prefill/refresh (use_cache) and each block's first step have
+        # no drift ref -> last_*_vec is None -> skipped. The denominator is `div_steps`
+        # (drift-MEASURED steps), a DIFFERENT population from %SPARSE's per-forward step
+        # count -- the two are reported separately and are NOT complementary fractions.
+        if acc is not None and not use_cache and getattr(self, "layer_idx", None) == 0:
+            try:
+                post_ctx = getattr(self, "_sparse_ctx", None)
+                if post_ctx is not None:
+                    fv, kv = post_ctx.last_force_vec[0], post_ctx.last_kr_vec[0]
+                    if fv is not None and kv is not None:
+                        acc.record_divergence(fv, kv)
+            except Exception as e:
+                sys.stderr.write(f"[instrument] {e!r}\n")
+
+        return out
 
     patch_mod.sparse_attention_forward = instrumented_forward
 
@@ -411,17 +428,28 @@ def render_erosion_table(rows):
          "delta-cache MLP, batched per-sequence column selection. Random gsm8k prompts, "
          "left-padded. Only batch size varies.\n",
          "| batch | %SPARSE | attn FLOP ratio | MLP FLOP ratio | total reduction % | "
-         "avg attn keep_num | avg MLP keep frac | avg kr spread | force-vote hist |",
-         "|---|---|---|---|---|---|---|---|---|"]
+         "avg attn keep_num | avg MLP keep frac | avg kr spread | force-dense share (of drift steps) | force-vote hist |",
+         "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
+        share = r.get("force_dense_share", float("nan"))
+        div = r.get("div_steps", 0)
         L.append(
             f"| {r['batch']} | {r['pct_sparse']:.1f} | {r['attn_ratio']:.3f} | "
             f"{r['mlp_ratio']:.3f} | {r['total_reduction']:.1f} | {r['avg_attn_keep']:.1f} | "
-            f"{r['avg_mlp_keep']:.3f} | {r['avg_kr_spread']:.4f} | {r['force_vote_hist']} |"
+            f"{r['avg_mlp_keep']:.3f} | {r['avg_kr_spread']:.4f} | {share:.1f}% (n={div}) | "
+            f"{r['force_vote_hist']} |"
         )
-    L.append("\n**force-vote hist** = {n_rows_forcing_dense: step_count} per denoise step; "
-             "a mass at n>0 with n<batch is the `force.any()` over-refresh tax. **avg kr "
-             "spread** = mean(kr.max - kr.mean); >0 is the `kr.max()` keep_num inflation tax.\n")
+    L.append("\n**Load-bearing metrics** (read FRESH from the live cache, no lag): the realized "
+             "FLOP ratios, **avg attn keep_num**, **avg MLP keep frac**. Keep-inflation in these is "
+             "the dominant erosion driver (`kr.max()`).\n")
+    L.append("**Divergence diagnostics** (corroborating only): **avg kr spread** = "
+             "mean(kr.max - kr.mean); >0 is the `kr.max()` over-serve gap. **force-vote hist** = "
+             "{n_rows_forcing_dense: step_count}; **force-dense share** = fraction of those steps "
+             "with >=1 row voting dense. NOTE: the denominator here is `div_steps` "
+             "(drift-MEASURED steps), a DIFFERENT population from %SPARSE's per-forward step count. "
+             "force-dense share is NOT `1 - %SPARSE`: a vote is a per-row *intent*, and under the "
+             "rectangular cache it is usually absorbed as a wider sparse step (`kr.max()` over-serve), "
+             "not a realized dense FILTER step. Do not read the two as complementary fractions.\n")
     return "\n".join(L)
 
 
@@ -657,11 +685,14 @@ def erosion_main(args, model, tokenizer, set_accum):
             "total_reduction": reduction, "avg_attn_keep": acc.avg_attn_keep(),
             "avg_mlp_keep": acc.avg_mlp_keep_frac(),
             "avg_kr_spread": acc.avg_kr_spread(),
+            "div_steps": acc.div_steps,
+            "force_dense_share": acc.force_dense_share(),
             "force_vote_hist": acc.force_vote_hist,
         })
         print(f"[erosion] B={B}: %SPARSE={acc.pct_sparse():.1f} "
               f"attn={attn_ratio:.3f} mlp={mlp_ratio:.3f} "
               f"reduction={reduction:.1f}% kr_spread={acc.avg_kr_spread():.4f} "
+              f"force_dense_share={acc.force_dense_share():.1f}%/{acc.div_steps}steps "
               f"hist={acc.force_vote_hist}", flush=True)
     with open(args.erosion_out, "w") as fh:
         fh.write(render_erosion_table(rows))
