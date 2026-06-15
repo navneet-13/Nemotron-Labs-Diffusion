@@ -51,6 +51,17 @@ and SPARSE calls at reduced cost):
 Both fold the FILTER/SPARSE step mix *and* the keep fraction into one number:
 `mlp_ratio = %sparse + %sparse_complement·1 = %dense + %sparse·keep_frac`.
 
+> **Ratio-of-sums, never mean-of-ratios.** Because `mean(aᵢ/bᵢ) ≠ (Σaᵢ)/(Σbᵢ)`, the ratios are
+> formed by **summing the actual per-(step, layer) FLOPs first** (the `q_kv_*`, `mlp_*` accumulators
+> add once per layer-call) and dividing the totals. This is the FLOP-weighted aggregate — the
+> physically correct "fraction of total compute saved." An unweighted mean of per-step reduction
+> ratios would be **wrong**: it over-weights cheap short-prefix steps. The combined-reduction weights
+> use `avg_prefix` (a mean), but that is **exact, not an approximation** — `q_len` is constant per
+> call, so `Σ kv = N·mean(kv)` and `per_layer_flops(mean_kv)` reproduces the true summed shares.
+> The keep-fraction / kr_spread numbers *are* means, but they are diagnostics only (never inputs to
+> the reduction); the decomposition `1 − mlp_ratio = %sparse·(1 − keep_frac)` is exact because
+> tokens-per-call is constant.
+
 ## Keep ratio / keep_num (the per-sparse-step intensity)
 
 Measured **directly from the live cache** on each realized SPARSE call (not inferred):

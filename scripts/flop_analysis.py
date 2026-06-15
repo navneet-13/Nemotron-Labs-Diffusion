@@ -688,7 +688,10 @@ def erosion_main(args, model, tokenizer, set_accum):
         mlp_ratio = acc.mlp_realized_ratio()
         # total-model matmul reduction: weight the kv-dependent attention term and the
         # MLP term by their dense per-layer FLOP shares at the measured avg prefix.
-        comp = per_layer_flops(int(acc.avg_prefix()) + args.block_length)
+        # avg_prefix (a mean) is used only for the attn_kv weight; this is EXACT, not an
+        # approximation: q_len is constant per call so sum(kv)=N*mean(kv). Keep it float
+        # (no int truncation). The reduction itself is ratio-of-sums, never mean-of-ratios.
+        comp = per_layer_flops(acc.avg_prefix() + args.block_length)
         kv_term = comp["attn_kv"]      # scores + av (kv_len-dependent term)
         mlp_term = comp["mlp"]
         total = comp["total"]
