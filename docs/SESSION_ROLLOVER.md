@@ -17,7 +17,8 @@ Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
 2. **MLP delta-cache neuron-sparsity** (Chipmunk-style freeze-not-zero) — accuracy-neutral, ~21%
    total-model FLOP cut at batch=1.
 3. **Batch-scaling FLOP-erosion study** (this session) — accuracy stays flat at B=1/2/4 but the
-   FLOP saving erodes 15.4%→2.1% (both drivers material, ≈⅓ refresh/⅔ keep-inflation); go/no-go decided (§8).
+   FLOP saving erodes 15.4%→2.1% **in reactive** (both drivers material, ≈⅓ refresh/⅔ keep-inflation);
+   **DEFERRED (default) is batch-robust: 20.3%→10.1%, same accuracy** — use deferred at batch>1 (§8).
 
 **Two standing caveats:**
 - **No wall-clock speedup** as implemented — the sparse path is ~1.9× *slower* than dense despite
@@ -243,6 +244,23 @@ fixable per-row.
 
 **Conclusion / go-no-go: per-row varlen attention = NO-GO** for total FLOP. The delta cache keeps
 accuracy flat but can't keep FLOP cheap once the consensus keep-fraction inflates.
+
+**REACTIVE vs DEFERRED (2026-06-14, measured both, 6 GPUs in parallel) — the erosion is REACTIVE-ONLY.**
+The whole erosion story above is REACTIVE mode. Re-ran the sweep in DEFERRED (default) — accuracy +
+combined FLOP↓ side by side (acc 250 gsm8k, FLOP 32):
+| mode | B | %dense | combined FLOP↓ | MLP keep | accuracy | TPF |
+|---|---|---|---|---|---|---|
+| reactive | 1/2/4 | 53/67/77 | 15.4/5.2/2.1% | 0.59/0.80/0.89 | 91.2/91.2/90.8 | 1.56/2.19/3.31 |
+| **deferred** | 1/2/4 | 44/52/53 | **20.3/13.5/10.1%** | 0.55/0.65/0.73 | 91.2/91.6/90.8 | ~1.56/2.19/3.13 |
+- **Accuracy batch-invariant in BOTH modes (~91%); TPF ~mode-independent (batch-amortization driven).**
+- **Deferred erodes GENTLY (20.3→10.1%) vs reactive's collapse (15.4→2.1%); ~4.8× the saving at B=4, same
+  acc.** Both drivers tamer in deferred (%dense plateaus 44→53 vs 53→77; keep 0.55→0.73 vs 0.59→0.89).
+- **Why:** reactive forces dense SAME-step EVERY step per layer → batched `force.any()` fires constantly
+  as B grows; deferred measures only on sparse steps + applies NEXT step → far less trigger-happy.
+- **Takeaway: USE DEFERRED at batch>1** (it's already the default). The "batching kills the saving"
+  caveat is reactive-specific. NO-GO on varlen still holds (attn <1% FLOPs, mode-independent).
+- Measured via one-off `/eic/data/n41/tmp/dvr_one.py` (param: mode, B) — NOT committed code; the
+  committed erosion mode still defaults to reactive. To reproduce deferred: drop `--reactive-drift`.
 
 **Study commits (all merged, in order):** `cd19982` (drift-vector stash), `203eb19`+`3b10e46`
 (divergence/keep_num accumulators + fixes), `1568065` (run_config_batched + loader OOM fix),

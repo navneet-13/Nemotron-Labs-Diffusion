@@ -13,8 +13,10 @@ drives the erosion. **Measurement only — no change to the sparse path's behavi
 
 - **Accuracy is batch-invariant:** 91.2% / 91.2% / 90.8% at B=1/2/4 (gsm8k, 250 problems).
   The per-row-attention + shared-consensus-MLP design holds quality at B>1.
-- **The sparsity FLOP benefit erodes hard:** total-model matmul reduction **15.4% → 5.2% →
-  2.1%** at B=1/2/4.
+- **The sparsity FLOP benefit erodes hard IN REACTIVE MODE:** total-model matmul reduction
+  **15.4% → 5.2% → 2.1%** at B=1/2/4. **This is a reactive-mode artifact** — the default **deferred**
+  mode is far more batch-robust (**20.3% → 13.5% → 10.1%**, ~4.8× the saving at B=4) at the same
+  accuracy. See "Reactive vs deferred" below; deferred is the better mode at batch>1.
 - **Both drivers are material — not "keep-inflation alone".** The MLP saving factors as
   `%SPARSE · (1 − keep_frac)`, and BOTH factors degrade with batch: the realized `%SPARSE` falls
   **46.8% → 22.6%** (driver a, `force.any()` refresh — more whole steps forced dense) AND the MLP
@@ -25,6 +27,46 @@ drives the erosion. **Measurement only — no change to the sparse path's behavi
   correctness".)
 - **Batched throughput still improves** even as the sparsity benefit erodes: TPF (tokens per
   forward) 1.56 → 2.19 → 3.31 (≈2.1× at B=4), because forwards amortize across the batch.
+
+## Reactive vs deferred — the default (deferred) is far more batch-robust
+
+The erosion above is measured in **reactive** drift mode. Repeating the sweep in **deferred** mode
+(`reactive_drift=False`, the default) — same config otherwise — shows the erosion is largely a
+reactive artifact. FLOP/structural on 32 gsm8k problems; accuracy on 250.
+
+| mode | B | %dense | attn FLOP↓ | MLP FLOP↓ | **combined FLOP↓** | avg MLP keep | **accuracy** | TPF |
+|---|---|---|---|---|---|---|---|---|
+| reactive | 1 | 53.2 | 17.9% | 19.0% | **15.4%** | 0.593 | 91.2% | 1.56 |
+| reactive | 2 | 67.3 | 4.7% | 6.4% | **5.2%** | 0.804 | 91.2% | 2.19 |
+| reactive | 4 | 77.4 | 1.9% | 2.6% | **2.1%** | 0.886 | 90.8% | 3.31 |
+| **deferred** | 1 | 44.4 | 24.0% | 25.0% | **20.3%** | 0.550 | 91.2% | ~1.56 |
+| **deferred** | 2 | 51.8 | 15.1% | 16.7% | **13.5%** | 0.653 | 91.6% | 2.19 |
+| **deferred** | 4 | 53.4 | 11.9% | 12.5% | **10.1%** | 0.732 | 90.8% | 3.13 |
+
+(`%dense` = 100 − realized %SPARSE = fraction of denoise attention calls that ran dense/FILTER.
+`attn FLOP↓`/`MLP FLOP↓` = realized 1−ratio. `combined` = total-model. accuracy/TPF from `evaluate.py`,
+250 gsm8k. deferred B=1 TPF not separately re-timed — batch-1 amortization matches reactive.)
+
+**Findings:**
+- **Accuracy is batch-invariant in BOTH modes** — reactive 91.2/91.2/90.8, deferred 91.2/91.6/90.8.
+  Neither mode trades accuracy for its sparsity.
+- **Throughput (TPF) is ~mode-independent** — it is set by batch amortization, not the drift policy
+  (deferred B=2 = 2.19 = reactive; B=4 3.13 vs 3.31).
+- **FLOP is where they split.** Deferred erodes gently (20.3 → 13.5 → 10.1%); reactive collapses
+  (15.4 → 5.2 → 2.1%). At B=4 deferred saves **~4.8×** more, at equal accuracy and throughput. Both
+  drivers are tamer in deferred: `%dense` plateaus (44 → 52 → 53 vs reactive 53 → 67 → 77) and
+  keep-inflation is milder (MLP keep 0.55 → 0.73 vs 0.59 → 0.89).
+- **Why:** reactive re-measures drift at the top of EVERY step and forces dense SAME-step, so the
+  batched `force.any()` (any row drifts → whole step dense) fires ever more as batch grows. Deferred
+  measures only on sparse steps and applies the refresh the NEXT step — much less trigger-happy, so it
+  keeps more steps sparse. (Deferred's `force_dense` is ORed across layers too, i.e. more aggressive in
+  the layer dimension, yet still erodes less — the same-step-every-step re-evaluation is the dominant
+  factor.)
+
+**Takeaway: use deferred at batch>1.** The "batching erodes the saving" headline is a reactive-mode
+property; the default deferred mode keeps a ~10% total-model FLOP cut at B=4 with no accuracy cost. The
+driver decomposition and `%SPARSE`/keep analysis in the rest of this doc are for the **reactive** config
+(the original study target); the same factoring applies to deferred but with much gentler slopes.
 
 ## FLOP-erosion measurement (32 random gsm8k problems, left-padded, max_new_tokens 512)
 
