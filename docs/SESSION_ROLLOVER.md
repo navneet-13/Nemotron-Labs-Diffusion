@@ -2,17 +2,21 @@
 
 **Purpose:** lossless context handoff. Everything needed to reconstruct the project state,
 results, decisions, fixes, gotchas, decided-AGAINST items, and open follow-ups — so the next
-session does **no redundant work**. Last updated **2026-06-13** (end of the batch-scaling study).
+session does **no redundant work**. Last updated **2026-06-15** (block-size × refresh-method study,
+doc/repo hardening, fork push).
 
-> Read order to resume: §0 (state) → §1 (env, READ before running anything) → §11 (NOT-TODOs, so
-> you don't redo decided-against work) → §12 (open follow-ups) → §13 (doc/commit index).
+> **NEW canonical entry point:** start at **`SPARSE_PORT.md`** (root) → `docs/SETUP.md` →
+> `docs/SPARSE_PORT_IMPLEMENTATION.md` → `docs/METRICS_METHODOLOGY.md` → the study docs. This
+> rollover is the session-history/decisions handoff; the impl guide is the technical reference.
+> Read order to resume: **§A (this session's addendum)** → §0 → §1 (env) → §11 (NOT-TODOs) →
+> §12 (follow-ups) → §13 (index).
 
 ---
 
 ## 0. TL;DR / current state
 Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
-**Nemotron-Labs-Diffusion-8B**. Three sub-projects, all **COMPLETE**, on a **local** branch
-(nothing pushed):
+**Nemotron-Labs-Diffusion-8B**. (Branch now **pushed to a personal fork** — see §A.) Sub-projects,
+all **COMPLETE**:
 1. **Attention column-sparsity** (KV-prefix pruning, adaptive ratio) — accuracy-neutral on gsm8k.
 2. **MLP delta-cache neuron-sparsity** (Chipmunk-style freeze-not-zero) — accuracy-neutral, ~21%
    total-model FLOP cut at batch=1.
@@ -27,21 +31,92 @@ Ported the Sparse-dLLM "column sparsity + adaptive ratio" technique onto
 - **Batching erodes the FLOP saving** (the `kr.max()`/`force.any()` collapse, §6/§8) but **lifts
   throughput** (TPF) regardless.
 
-**No active open implementation task.** The batch-scaling study closed with a decision (per-row
-varlen attention = NO-GO). The cheapest *optional* next experiment is the `kr.max()`→`kr.mean()`
-sweep (§12 #1). Branch is clean, 65 CPU tests green, nothing running.
+**No active open implementation task.** All measurement work this session is complete. 65 CPU tests
+green. The cheapest *optional* next experiments: τ sweep, and the static-keep refresh sweep (§A.6/§12).
+
+---
+
+## A. SESSION ADDENDUM (2026-06-15) — read this first
+
+This session was **measurement, metric-correctness, and documentation** — NO change to the sparse
+mechanism in `sparse_port/` (last code touch there was prior-session `1568065`). What happened:
+
+### A.1 Metric bugs found + fixed (two changed conclusions)
+1. **`%SPARSE` measured the *schedule*, not reality** (`31a51ce`). Counted off `ctx.cache_state`
+   (loop cadence); in reactive mode drift forces dense via the per-layer `eff_cs`/`layer_cache_state`,
+   which bypasses `ctx.cache_state`. Old `%SPARSE` was batch-invariant (~75%) and blind to reactive
+   refreshes. **Fixed: read realized `eff_cs`, count per-call over all layers** (mirrors the MLP path).
+   Realized `%SPARSE` then falls 46.8→22.6% at B=1/2/4. This **overturned** "driver a (refresh)
+   swamped" → BOTH drivers material (≈⅓ refresh / ⅔ keep-inflation). Headline FLOP unchanged.
+2. **Divergence one-step lag** (`8c27faa`). Force-vote/kr_spread read *before* the forward stashed the
+   vectors. Fixed: read post-forward. force-dense share 4.9/28.8/46.6% → 12.4/32.3/47.9%.
+3. **Ratio-of-sums, not mean-of-ratios** (`84b6496`). Confirmed the FLOP reduction already sums actual
+   per-(step,layer) FLOPs then ratios (correct, FLOP-weighted) — NOT a mean of per-step ratios. Removed
+   a sub-token `int()` on `avg_prefix`. Documented in `docs/METRICS_METHODOLOGY.md`.
+
+### A.2 Block-size × refresh-method study (NEW, COMPLETE) — `docs/block_size_and_refresh_study.md`
+Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-only} × B∈{1,2,4}) for
+**bl=8 and bl=32**. Key results:
+- **`fixed_update ≥ block_length` ≡ `fixed_update=0` (drift-only)** — confirmed *bit-identical FLOP AND
+  exact accuracy* (fu=32 vs fu=0 at bl=32, all 6 cells). Because `steps_per_block = block_length`
+  (`generate.py:98`), the period-N cadence can't fire inside an N-step block. So `fu=8` is **inert at
+  bl=8** (= drift-only) but **active at bl=32** (FILTER at i=0,8,16,24).
+- **Larger block → more FLOP saving** (longer block amortizes the block-start FILTER).
+- **Best config is block-size-dependent — no universal winner:**
+  - **bl=8 → deferred drift-only** (`--fixed-update 0`): 20.3/13.5/10.1% FLOP↓ at ≈dense accuracy.
+  - **bl=32 → deferred periodic** (`--fixed-update 8`): 17–27% FLOP↓; drift-only here over-stales the
+    long block and loses 4–5 pts accuracy.
+- **Mechanism — "staleness budget":** dropped KV cols + frozen MLP neurons go stale between refreshes;
+  short blocks can't accumulate drift (lazy refresh is free), long blocks can (need periodic refresh).
+- **Adaptive coupling (why more refreshes ≠ more accuracy):** more refreshes keep drift low → adaptive
+  `kr` keeps *fewer* neurons → accuracy ~flat, FLOP profile shifts. To see "more refresh→more acc" you
+  must use a **static** keep_ratio (not `--dynamic`).
+- Reactive-vs-deferred batch-scaling (corrected, `02770a5`): deferred batch-robust, reactive collapses.
+
+### A.3 Tooling added (committed)
+- `scripts/erosion_mode_compare.py <mode> <B> [fixed_update=8] [block_length=8]` — per-cell FLOP/ratios.
+- `scripts/step_decomposition.py <mode> <B> [fixed_update=8] [block_length=8]` — FILTER/SPARSE step split
+  (`dense` mode = exact-dense via keep=1.0). Both label `fu≥block_length` as `drift-only`.
+- `scripts/flop_analysis.py` instrumentation: realized `%SPARSE`/eff_cs, `force_dense_share`, `div_steps`.
+
+### A.4 Docs added (committed) — the repo is now self-serve
+`SPARSE_PORT.md` (root START-HERE) · `docs/SETUP.md` (env) · `docs/SPARSE_PORT_IMPLEMENTATION.md`
+(technique+metrics+results+repo map) · `docs/METRICS_METHODOLOGY.md` (how metrics are gathered) ·
+`docs/block_size_and_refresh_study.md` (the bl tables) · `requirements.txt` (pinned runtime deps).
+
+### A.5 Env correction + infra (IMPORTANT)
+- **Actual live env: torch 2.9.1 / CUDA 12.8 (cu128)**, transformers 4.57.1, datasets 4.8.5, numpy
+  2.4.4, Python 3.11.15, **accelerate NOT installed**. The old "cu124" note was STALE — corrected in
+  `requirements.txt` + `docs/SETUP.md`.
+- **Fork remote:** `fork` → `https://github.com/navneet-13/Nemotron-Labs-Diffusion` (the user's fork;
+  HTTPS URL but git's `insteadOf` rewrites to SSH so push needs no PAT). **Pushed** branch
+  `worktree-sparse-attn-port` here. `origin` = NVlabs — still do NOT push there.
+- **GPU fan-out pattern:** independent `(mode,B,fu,bl)` cells run fully parallel across the 8 GPUs
+  (each loads its own ~16 GB bf16 model). One-off orchestration scripts lived in `/eic/data/n41/tmp/`.
+
+### A.6 What does NOT work / decided-against (this session)
+- **`fixed_update ≥ block_length` does nothing vs `fu=0`** — don't expect a periodic effect there.
+- **More refreshes do NOT raise accuracy in adaptive mode** (the §A.2 coupling). Only a STATIC-keep
+  sweep (`--keep-ratio 0.5 --mlp-keep-ratio 0.5 --fixed-update {1,2,4,8}`, no `--dynamic`) would isolate
+  the refresh→accuracy trend — NOT YET RUN (optional follow-up).
+- `fu=2` at bl=8 is the refresh-*count* analog of `fu=8`@bl=32, not the *density* analog (4× denser).
+
+### A.7 Uncommitted state (as of handoff)
+`docs/block_size_and_refresh_study.md` was just rewritten with the full bl=8+bl=32 tables and this
+rollover update — **commit + push to `fork` pending user OK.** Everything else is committed and pushed
+(fork at `d868626`).
 
 ---
 
 ## 1. Environment & how to run  ← READ THIS BEFORE RUNNING ANYTHING
 - **Worktree (cwd):** `/research/data/transfer/data/n41/Nemotron-Labs-Diffusion/.claude/worktrees/sparse-attn-port`
-- **Branch:** `worktree-sparse-attn-port` (LOCAL only; **never pushed**). `origin` = NVlabs upstream
-  — do NOT push without explicit OK.
+- **Branch:** `worktree-sparse-attn-port`. **Pushed to `fork`** (user's fork, §A.5); `origin` = NVlabs
+  upstream — do NOT push there without explicit OK.
 - **Revert tag:** `drift-deferred-v1` (commit `7039e98`) = deferred-drift-only, before reactive added.
-- **Python interpreter (LIVE this session):** `/eic/data/n41/conda-envs/agentic-bench/bin/python`
-  (Python 3.11, torch cu124, transformers newer, **datasets 4.8.5**). NOTE: an OLDER memory/rollover
-  referenced `/eic/data/n41/nemotron-diff/envs/diff` with `ENV_PREFIX` — that is a *different,
-  stale* env; **agentic-bench is the one actually used now.**
+- **Python interpreter (LIVE):** `/eic/data/n41/conda-envs/agentic-bench/bin/python` — **Python 3.11.15,
+  torch 2.9.1 / CUDA 12.8 (cu128), transformers 4.57.1, datasets 4.8.5, numpy 2.4.4, accelerate NOT
+  installed.** (The old "cu124" note was STALE; pinned in `requirements.txt`.) An even older memory
+  referenced `/eic/data/n41/nemotron-diff/envs/diff` — a *different, stale* env; agentic-bench is live.
 - **Env redirect (MANDATORY — home is FULL):** `source /eic/data/n41/env.sh` before every run.
   Home `/nethome/n41` is **100% full (51G/51G, 0 free)**, so all caches/models/tmp MUST go to
   `/eic`. `env.sh` exports HF_HOME=`/eic/data/n41/nemotron-diff/hf_cache`, HUGGINGFACE_HUB_CACHE,
@@ -343,7 +418,11 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
    (TPF) as the separate B>1 win.
 
 ## 13. Cross-reference index
-**Docs (in worktree `docs/`):** `batch_scaling_erosion.md` (study writeup), `batch_scaling_erosion_flop.md`
+**Entry point:** `SPARSE_PORT.md` (root START-HERE). **Setup:** `docs/SETUP.md` + `requirements.txt`.
+**Technical refs (NEW this session):** `docs/SPARSE_PORT_IMPLEMENTATION.md` (technique+metrics+repo map),
+`docs/METRICS_METHODOLOGY.md` (how metrics gathered), `docs/block_size_and_refresh_study.md`
+(bl=8/bl=32 comprehensive tables). **Scripts:** `scripts/{flop_analysis,erosion_mode_compare,step_decomposition}.py`.
+**Earlier docs (in `docs/`):** `batch_scaling_erosion.md` (study writeup), `batch_scaling_erosion_flop.md`
 (raw FLOP table), `mlp_results.md`, `flop_analysis{,_mlp,_adaptive}.md`, `mlp_skew.md`, `drift_design.md`,
 `superpowers/specs/2026-06-13-batch-scaling-erosion-design.md`,
 `superpowers/plans/{2026-06-11-sparse-attention-port.md, 2026-06-12-mlp-delta-sparsity.md, 2026-06-13-batch-scaling-erosion.md}`.
@@ -354,7 +433,8 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
 (`batch-scalling-column`, `sparse_modeling.py`).
 
 ## 14. Status of background work
-Nothing running (all GPUs idle). Branch local, all committed. 65 CPU tests + 1 gpu green. Default is
-`reactive_drift=False` (deferred); reactive behind the flag; revert tag `drift-deferred-v1`. Home fs
+Nothing running (all GPUs idle). Branch **pushed to `fork`** at `d868626`; `docs/block_size_and_refresh_study.md`
++ this rollover update are **uncommitted** (commit+push pending OK, §A.7). 65 CPU tests + 1 gpu green.
+Default is `reactive_drift=False` (deferred); reactive behind the flag; revert tag `drift-deferred-v1`. Home fs
 full (redirect via env.sh mandatory). No open implementation task; §12 #1 is the recommended optional
 next step.
