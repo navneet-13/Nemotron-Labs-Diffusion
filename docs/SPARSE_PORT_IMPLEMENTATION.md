@@ -27,8 +27,11 @@ explicit OK). Last updated 2026-06-15.
 
 ## 1. Quick start
 
+> **Fresh checkout?** See `docs/SETUP.md` for full environment setup (Python 3.11, CUDA-matched
+> torch, `requirements.txt`, model access). The commands below assume that env is ready.
+
 ```bash
-source /eic/data/n41/env.sh                       # MANDATORY: home fs is full; redirects caches/models to /eic
+source /eic/data/n41/env.sh                       # MANDATORY on the dev box: home fs full; redirects caches/models to /eic (machine-specific — see SETUP.md §7)
 PY=/eic/data/n41/conda-envs/agentic-bench/bin/python   # the live env (Py3.11, torch cu124, datasets 4.8.5)
 cd /research/data/transfer/data/n41/Nemotron-Labs-Diffusion/.claude/worktrees/sparse-attn-port
 

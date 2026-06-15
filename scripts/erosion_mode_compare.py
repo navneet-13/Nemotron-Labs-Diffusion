@@ -29,13 +29,16 @@ def build_cfg(reactive, fixed_update=8):
                         mlp_sparse=True, reactive_drift=reactive)
 
 
-def main(mode, B, fixed_update=8, nprob=32):
+def main(mode, B, fixed_update=8, block_length=8, nprob=32):
     cfg = build_cfg(mode == "reactive", fixed_update)
-    method = "dynamic_ratio(fu0)" if fixed_update == 0 else f"periodic+drift(fu{fixed_update})"
+    # cadence only fires when 0 < fixed_update < block_length; otherwise it's drift-only
+    # (fu=0 sentinel, OR fu>=block_length where i%fu==0 only at the block-start i=0).
+    no_cadence = (fixed_update == 0 or fixed_update >= block_length)
+    method = f"drift-only(fu{fixed_update})" if no_cadence else f"periodic+drift(fu{fixed_update})"
     model, tok = load_model(device="cuda", dtype=torch.bfloat16)
     set_accum = fa.install_instrumentation()
     questions = fa.load_gsm8k(nprob)
-    args = types.SimpleNamespace(block_length=8, max_new_tokens=512, threshold=0.9, batch_size=B)
+    args = types.SimpleNamespace(block_length=block_length, max_new_tokens=512, threshold=0.9, batch_size=B)
     acc = (fa.run_config_batched(model, tok, questions, cfg, set_accum, args)
            if B > 1 else fa.run_config(model, tok, questions, cfg, set_accum, args))
     ar, mr = acc.realized_ratio(), acc.mlp_realized_ratio()
@@ -44,9 +47,10 @@ def main(mode, B, fixed_update=8, nprob=32):
     print(f"[{method}|{mode}] B={B}: pct_sparse={acc.pct_sparse():.1f} %dense={100 - acc.pct_sparse():.1f} "
           f"attn_ratio={ar:.3f} mlp_ratio={mr:.3f} attn_red={100 * (1 - ar):.1f}% "
           f"mlp_red={100 * (1 - mr):.1f}% combined={red:.1f}% mlp_keep={acc.avg_mlp_keep_frac():.3f} "
-          f"force_dense_share={acc.force_dense_share():.1f}%/{acc.div_steps}", flush=True)
+          f"force_dense_share={acc.force_dense_share():.1f}%/{acc.div_steps} bl={block_length}", flush=True)
 
 
 if __name__ == "__main__":
     fu = int(sys.argv[3]) if len(sys.argv) > 3 else 8
-    main(sys.argv[1], int(sys.argv[2]), fu)
+    bl = int(sys.argv[4]) if len(sys.argv) > 4 else 8
+    main(sys.argv[1], int(sys.argv[2]), fu, bl)

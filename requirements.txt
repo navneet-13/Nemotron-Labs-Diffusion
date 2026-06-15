@@ -1,0 +1,21 @@
+# Runtime dependencies for the sparse_port column-sparsity + delta-cache MLP work.
+# Versions pinned to the environment these results were measured on (2026-06, Python 3.11.15).
+#
+# IMPORTANT: install torch FIRST with a CUDA-matched wheel (NOT from the PyPI default),
+# then `pip install -r requirements.txt`:
+#
+#     pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+#
+# cu128 == the CUDA 12.8 build used here (CUDA reported available on 8x RTX A5000).
+# Pick the wheel matching your GPU driver (e.g. cu124 / cu121) if different; the code
+# only requires a working CUDA torch >= 2.4.
+#
+# torch==2.9.1   # <- install via the index-url above; left commented so pip doesn't grab the CPU/default-CUDA build
+
+transformers==4.57.1
+datasets==4.8.5
+numpy==2.4.4
+tokenizers==0.22.2
+safetensors==0.7.0
+huggingface-hub==0.36.2
+sentencepiece==0.2.1
