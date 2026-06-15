@@ -101,10 +101,10 @@ Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-on
   the refresh→accuracy trend — NOT YET RUN (optional follow-up).
 - `fu=2` at bl=8 is the refresh-*count* analog of `fu=8`@bl=32, not the *density* analog (4× denser).
 
-### A.7 Uncommitted state (as of handoff)
-`docs/block_size_and_refresh_study.md` was just rewritten with the full bl=8+bl=32 tables and this
-rollover update — **commit + push to `fork` pending user OK.** Everything else is committed and pushed
-(fork at `d868626`).
+### A.7 Commit/push state (as of handoff)
+`docs/block_size_and_refresh_study.md` (full bl=8+bl=32 tables) and this rollover addendum were
+committed at **`24c84d1`** and **pushed to `fork`**. This §A.7/§14 status update is the only
+follow-up commit after that. Everything is committed and pushed — **nothing pending**.
 
 ---
 
@@ -433,8 +433,8 @@ Prior sessions: 1. prefix-pruning bug (`e63cc6d`); 2. OOM missing `@torch.no_gra
 (`batch-scalling-column`, `sparse_modeling.py`).
 
 ## 14. Status of background work
-Nothing running (all GPUs idle). Branch **pushed to `fork`** at `d868626`; `docs/block_size_and_refresh_study.md`
-+ this rollover update are **uncommitted** (commit+push pending OK, §A.7). 65 CPU tests + 1 gpu green.
+Nothing running (all GPUs idle). Branch **pushed to `fork`** — rollover + bl=8/bl=32 study tables at
+`24c84d1`, this status fix in the follow-up commit; **nothing uncommitted/pending** (§A.7). 65 CPU tests + 1 gpu green.
 Default is `reactive_drift=False` (deferred); reactive behind the flag; revert tag `drift-deferred-v1`. Home fs
 full (redirect via env.sh mandatory). No open implementation task; §12 #1 is the recommended optional
 next step.
