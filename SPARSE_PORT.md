@@ -22,6 +22,7 @@ FLOP/throughput (no wall-clock speedup without a fused kernel).
 | **`docs/SPARSE_PORT_IMPLEMENTATION.md`** | the full technique, every metric, results, repo map, NOT-TODOs, follow-ups |
 | **`docs/METRICS_METHODOLOGY.md`** | exactly how FLOP reduction / keep ratio / %SPARSE are measured |
 | `docs/batch_scaling_erosion.md` | batch-scaling study (reactive vs deferred, drivers) |
+| `docs/block_size_and_refresh_study.md` | bl=8 vs bl=32 × periodic vs drift-only refresh, with dense baseline |
 | `docs/SESSION_ROLLOVER.md` | session state / decisions / commit history |
 | `sparse_port/README.md` | the package-level API/knobs overview |
 
