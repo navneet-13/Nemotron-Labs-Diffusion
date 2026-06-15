@@ -1,8 +1,10 @@
 """Step decomposition for ONE (mode, batch) cell: average denoise forwards per
 problem, split into FILTER (dense) vs SPARSE, plus keep fractions / realized ratios.
 
-Usage:  PYTHONPATH=<repo-root> python scripts/step_decomposition.py <reactive|deferred|dense> <B>
+Usage:  PYTHONPATH=<repo-root> python scripts/step_decomposition.py <reactive|deferred|dense> <B> [fixed_update]
 
+fixed_update (default 8) selects the refresh method for reactive/deferred:
+  8 -> periodic+drift (existing);  0 -> dynamic_ratio (Sparse-dLLM-faithful, block-start FILTER + drift).
 'dense' = keep_ratio 1.0, every step FILTER (exact-dense parity) -> the baseline.
 NOTE: absolute forwards/problem is sample-noisy at small --nprob and drops with
 batch (forward amortization); the robust signal is the FILTER/SPARSE *fractions*.
@@ -18,17 +20,18 @@ from sparse_port.loader import load_model
 from sparse_port.config import SparseConfig
 
 
-def build_cfg(mode, B):
+def build_cfg(mode, B, fixed_update=8):
     if mode == "dense":
         return SparseConfig(enabled=True, keep_ratio=1.0, dynamic=False, fixed_update=1,
                             per_head=True, pool_kernel_size=3, batched=(B > 1), mlp_sparse=False)
     return SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9, base_ratio=0.5,
-                        fixed_update=8, per_head=True, pool_kernel_size=3, batched=True,
+                        fixed_update=fixed_update, per_head=True, pool_kernel_size=3, batched=True,
                         mlp_sparse=True, reactive_drift=(mode == "reactive"))
 
 
-def main(mode, B, nprob=32):
-    cfg = build_cfg(mode, B)
+def main(mode, B, fixed_update=8, nprob=32):
+    cfg = build_cfg(mode, B, fixed_update)
+    method = "dense" if mode == "dense" else ("dynamic_ratio(fu0)" if fixed_update == 0 else f"periodic+drift(fu{fixed_update})")
     model, tok = load_model(device="cuda", dtype=torch.bfloat16)
     L = model.config.num_hidden_layers
     set_accum = fa.install_instrumentation()
@@ -43,10 +46,11 @@ def main(mode, B, nprob=32):
     ctx = acc.ctx_calls / L / nprob              # prefill + post-block refresh (always dense)
     mr, ar = acc.mlp_realized_ratio(), acc.realized_ratio()
     pct_dense = 100 * (filt + dens) / max(filt + spar + dens, 1e-9)
-    print(f"[{mode}] B={B}: denoise_fwd/prob={fwd:.1f} FILTER={filt:.1f} SPARSE={spar:.1f} "
+    print(f"[{method}|{mode}] B={B}: denoise_fwd/prob={fwd:.1f} FILTER={filt:.1f} SPARSE={spar:.1f} "
           f"dense_pass={dens:.1f} ctx(refresh)/prob={ctx:.1f} %dense={pct_dense:.1f} "
           f"mlp_keep={acc.avg_mlp_keep_frac():.3f} mlp_ratio={mr:.3f} attn_ratio={ar:.3f}", flush=True)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]))
+    fu = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    main(sys.argv[1], int(sys.argv[2]), fu)

@@ -1,7 +1,11 @@
 """Measure ONE (drift-mode, batch) erosion cell: realized FLOP ratios, %sparse,
 combined reduction, MLP keep, force-dense divergence.
 
-Usage:  PYTHONPATH=<repo-root> python scripts/erosion_mode_compare.py <reactive|deferred> <B>
+Usage:  PYTHONPATH=<repo-root> python scripts/erosion_mode_compare.py <reactive|deferred> <B> [fixed_update]
+
+fixed_update selects the refresh method (default 8):
+  - 8  -> "periodic+drift": FILTER every 8 steps PLUS drift-triggered (our existing method)
+  - 0  -> "dynamic_ratio" (Sparse-dLLM-faithful): FILTER at block start only + drift-triggered
 
 Fan independent cells across GPUs with CUDA_VISIBLE_DEVICES. Pairs with
 scripts/step_decomposition.py (step counts) and evaluate.py (accuracy/TPF).
@@ -17,15 +21,17 @@ from sparse_port.loader import load_model
 from sparse_port.config import SparseConfig
 
 
-def build_cfg(reactive):
-    """The fixed erosion config; only reactive_drift and batch vary."""
+def build_cfg(reactive, fixed_update=8):
+    """The erosion config; reactive_drift, batch, and fixed_update vary.
+    fixed_update=0 == Sparse-dLLM-faithful dynamic_ratio (block-start FILTER + drift only)."""
     return SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9, base_ratio=0.5,
-                        fixed_update=8, per_head=True, pool_kernel_size=3, batched=True,
+                        fixed_update=fixed_update, per_head=True, pool_kernel_size=3, batched=True,
                         mlp_sparse=True, reactive_drift=reactive)
 
 
-def main(mode, B, nprob=32):
-    cfg = build_cfg(mode == "reactive")
+def main(mode, B, fixed_update=8, nprob=32):
+    cfg = build_cfg(mode == "reactive", fixed_update)
+    method = "dynamic_ratio(fu0)" if fixed_update == 0 else f"periodic+drift(fu{fixed_update})"
     model, tok = load_model(device="cuda", dtype=torch.bfloat16)
     set_accum = fa.install_instrumentation()
     questions = fa.load_gsm8k(nprob)
@@ -35,11 +41,12 @@ def main(mode, B, nprob=32):
     ar, mr = acc.realized_ratio(), acc.mlp_realized_ratio()
     comp = fa.per_layer_flops(int(acc.avg_prefix()) + args.block_length)
     red = 100.0 * ((comp["attn_kv"] * (1 - ar) + comp["mlp"] * (1 - mr)) / comp["total"])
-    print(f"[{mode}] B={B}: pct_sparse={acc.pct_sparse():.1f} %dense={100 - acc.pct_sparse():.1f} "
+    print(f"[{method}|{mode}] B={B}: pct_sparse={acc.pct_sparse():.1f} %dense={100 - acc.pct_sparse():.1f} "
           f"attn_ratio={ar:.3f} mlp_ratio={mr:.3f} attn_red={100 * (1 - ar):.1f}% "
           f"mlp_red={100 * (1 - mr):.1f}% combined={red:.1f}% mlp_keep={acc.avg_mlp_keep_frac():.3f} "
           f"force_dense_share={acc.force_dense_share():.1f}%/{acc.div_steps}", flush=True)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]))
+    fu = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    main(sys.argv[1], int(sys.argv[2]), fu)
