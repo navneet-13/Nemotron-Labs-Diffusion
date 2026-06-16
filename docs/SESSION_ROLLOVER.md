@@ -55,8 +55,8 @@ mechanism in `sparse_port/` (last code touch there was prior-session `1568065`).
    a sub-token `int()` on `avg_prefix`. Documented in `docs/METRICS_METHODOLOGY.md`.
 
 ### A.2 Block-size × refresh-method study (NEW, COMPLETE) — `docs/block_size_and_refresh_study.md`
-Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-only} × B∈{1,2,4}) for
-**bl=8 and bl=32**. Key results:
+Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-only} × B∈{1,2,4,8}) for
+**bl=8 and bl=32**. Accuracy on 250 gsm8k; FLOP/structural on 32. Key results:
 - **`fixed_update ≥ block_length` ≡ `fixed_update=0` (drift-only)** — confirmed *bit-identical FLOP AND
   exact accuracy* (fu=32 vs fu=0 at bl=32, all 6 cells). Because `steps_per_block = block_length`
   (`generate.py:98`), the period-N cadence can't fire inside an N-step block. So `fu=8` is **inert at
@@ -72,6 +72,12 @@ Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-on
   `kr` keeps *fewer* neurons → accuracy ~flat, FLOP profile shifts. To see "more refresh→more acc" you
   must use a **static** keep_ratio (not `--dynamic`).
 - Reactive-vs-deferred batch-scaling (corrected, `02770a5`): deferred batch-robust, reactive collapses.
+- **B=8 added 2026-06-16 (`375303f`):** trends hold. Accuracy still batch-flat (dense 93.2/92.8 at
+  bl=8/32; sparse 89–92%). Deferred stays far ahead of reactive: B=8 deferred 8.6–8.8% (bl=8) /
+  13.1–13.5% (bl=32) vs reactive 1.1–2.0% / 3.1–8.4%. At bl=32 the deferred periodic-vs-drift-only
+  accuracy edge washes out by B=8 (both ~3pt under dense). Run via **`scripts/batch_sweep.sh
+  "1,2,4,8" "8,32" 250`** (in-repo; free-GPU auto-pick; outputs → gitignored `runs/`). Raw logs in
+  `runs/b8_sweep/`. See [[keep-task-artifacts-in-worktree]].
 
 ### A.3 Tooling added (committed)
 - `scripts/erosion_mode_compare.py <mode> <B> [fixed_update=8] [block_length=8]` — per-cell FLOP/ratios.
