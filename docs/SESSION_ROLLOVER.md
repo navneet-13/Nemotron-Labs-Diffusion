@@ -92,7 +92,10 @@ Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-on
   HTTPS URL but git's `insteadOf` rewrites to SSH so push needs no PAT). **Pushed** branch
   `worktree-sparse-attn-port` here. `origin` = NVlabs — still do NOT push there.
 - **GPU fan-out pattern:** independent `(mode,B,fu,bl)` cells run fully parallel across the 8 GPUs
-  (each loads its own ~16 GB bf16 model). One-off orchestration scripts lived in `/eic/data/n41/tmp/`.
+  (each loads its own ~16 GB bf16 model). **Sweep runner: `scripts/batch_sweep.sh`** (in-repo,
+  committable; outputs → gitignored `runs/<tag>/`). Pick a FREE GPU per cell (<1 GB used) — the box
+  is shared (e.g. the Sparse-dLLM reference repo runs its own evals on some GPUs). Do NOT put runners
+  or results in `/eic/tmp` (only the HF model cache goes to /eic). See [[keep-task-artifacts-in-worktree]].
 
 ### A.6 What does NOT work / decided-against (this session)
 - **`fixed_update ≥ block_length` does nothing vs `fu=0`** — don't expect a periodic effect there.
@@ -334,8 +337,9 @@ combined FLOP↓ side by side (acc 250 gsm8k, FLOP 32):
   as B grows; deferred measures only on sparse steps + applies NEXT step → far less trigger-happy.
 - **Takeaway: USE DEFERRED at batch>1** (it's already the default). The "batching kills the saving"
   caveat is reactive-specific. NO-GO on varlen still holds (attn <1% FLOPs, mode-independent).
-- Measured via one-off `/eic/data/n41/tmp/dvr_one.py` (param: mode, B) — NOT committed code; the
-  committed erosion mode still defaults to reactive. To reproduce deferred: drop `--reactive-drift`.
+- Reproduce via in-repo tools: `scripts/erosion_mode_compare.py <mode> <B> <fu> <bl>` (FLOP) +
+  `evaluate.py … --batch-size N` (accuracy), or `scripts/batch_sweep.sh`. Drop `--reactive-drift`
+  for deferred. (The original numbers came from a one-off tmp script — bad habit, superseded.)
 
 **Study commits (all merged, in order):** `cd19982` (drift-vector stash), `203eb19`+`3b10e46`
 (divergence/keep_num accumulators + fixes), `1568065` (run_config_batched + loader OOM fix),

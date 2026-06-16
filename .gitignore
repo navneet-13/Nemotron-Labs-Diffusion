@@ -19,3 +19,4 @@ __pycache__/
 # Eval outputs (these go to $OUT_DIR by default)
 eval_suit_results/
 *.log
+runs/
