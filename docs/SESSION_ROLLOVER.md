@@ -76,8 +76,9 @@ Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-on
   bl=8/32; sparse 89–92%). Deferred stays far ahead of reactive: B=8 deferred 8.6–8.8% (bl=8) /
   13.1–13.5% (bl=32) vs reactive 1.1–2.0% / 3.1–8.4%. At bl=32 the deferred periodic-vs-drift-only
   accuracy edge washes out by B=8 (both ~3pt under dense). Run via **`scripts/batch_sweep.sh
-  "1,2,4,8" "8,32" 250`** (in-repo; free-GPU auto-pick; outputs → gitignored `runs/`). Raw logs in
-  `runs/b8_sweep/`. See [[keep-task-artifacts-in-worktree]].
+  "1,2,4,8" "8,32" 250`** (in-repo; free-GPU auto-pick). **All raw outputs (B=1/2/4/8) tracked** under
+  `runs/block_size_refresh/bl<BL>/B<B>/{ac,fl}_<mode>_<method>.out` (B=1/2/4 recovered from /eic/tmp +
+  verified vs doc; B=8 fresh). See [[keep-task-artifacts-in-worktree]].
 
 ### A.3 Tooling added (committed)
 - `scripts/erosion_mode_compare.py <mode> <B> [fixed_update=8] [block_length=8]` — per-cell FLOP/ratios.
@@ -99,7 +100,7 @@ Comprehensive tables (dense baseline + {reactive,deferred} × {periodic,drift-on
   `worktree-sparse-attn-port` here. `origin` = NVlabs — still do NOT push there.
 - **GPU fan-out pattern:** independent `(mode,B,fu,bl)` cells run fully parallel across the 8 GPUs
   (each loads its own ~16 GB bf16 model). **Sweep runner: `scripts/batch_sweep.sh`** (in-repo,
-  committable; outputs → gitignored `runs/<tag>/`). Pick a FREE GPU per cell (<1 GB used) — the box
+  committable; outputs → tracked `runs/block_size_refresh/bl<BL>/B<B>/`). Pick a FREE GPU per cell (<1 GB used) — the box
   is shared (e.g. the Sparse-dLLM reference repo runs its own evals on some GPUs). Do NOT put runners
   or results in `/eic/tmp` (only the HF model cache goes to /eic). See [[keep-task-artifacts-in-worktree]].
 

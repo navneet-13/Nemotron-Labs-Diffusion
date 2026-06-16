@@ -22,10 +22,9 @@ cd "$REPO" || exit 1
 source /eic/data/n41/env.sh
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 PY=/eic/data/n41/conda-envs/agentic-bench/bin/python
-TAG="sweep_$(date +%Y%m%d_%H%M%S)"
-OUT="$REPO/runs/$TAG"; RES="$OUT/results"; mkdir -p "$RES"
+OUT="$REPO/runs/block_size_refresh"; mkdir -p "$OUT"
 LOG="$OUT/progress.log"; : > "$LOG"
-echo "outputs -> $OUT"
+echo "outputs -> $OUT (per cell: bl<BL>/B<B>/{ac,fl}_<mode>_<method>.out)"
 
 # first GPU with <1000 MiB used (skips external jobs + the cell we just ran)
 pick_free_gpu() {
@@ -39,12 +38,13 @@ pick_free_gpu() {
   done
   echo 0
 }
-run() {  # run <label> <cmd...>
-  local label="$1"; shift
+run() {  # run <out-path-relative-to-OUT> <cmd...>
+  local rel="$1"; shift
+  local out="$OUT/$rel"; mkdir -p "$(dirname "$out")"
   local g; g=$(pick_free_gpu)
-  echo "[$(date +%H:%M:%S)] >>> $label on gpu$g" | tee -a "$LOG"
-  CUDA_VISIBLE_DEVICES=$g "$@" > "$RES/$label.out" 2>&1
-  echo "[$(date +%H:%M:%S)] <<< $label exit=$?" | tee -a "$LOG"
+  echo "[$(date +%H:%M:%S)] >>> $rel on gpu$g" | tee -a "$LOG"
+  CUDA_VISIBLE_DEVICES=$g "$@" > "$out" 2>&1
+  echo "[$(date +%H:%M:%S)] <<< $rel exit=$?" | tee -a "$LOG"
   sleep 8
 }
 
@@ -58,14 +58,15 @@ IFS=',' read -ra BS <<< "$BATCHES"
 for bl in "${BL[@]}"; do
   per=$([ "$bl" -ge 32 ] && echo 8 || echo 2)   # periodic cadence: bl8->fu2, bl32->fu8
   for B in "${BS[@]}"; do
+    D="bl${bl}/B${B}"   # cell dir under runs/block_size_refresh/
     # dense baseline (accuracy only; FLOP is 0 by definition)
-    run "ac_dense_bl${bl}_B${B}"            "${AE[@]}" --batch-size "$B" "${DN[@]}" --block-length "$bl"
+    run "$D/ac_dense.out"                   "${AE[@]}" --batch-size "$B" "${DN[@]}" --block-length "$bl"
     for mode in reactive deferred; do
       rflag=$([ "$mode" = reactive ] && echo "--reactive-drift" || echo "")
-      for label_fu in "per:$per" "drift:0"; do
+      for label_fu in "periodic:$per" "drift:0"; do
         name="${label_fu%%:*}"; fu="${label_fu##*:}"
-        run "fl_${mode}_${name}_bl${bl}_B${B}" "${FL[@]}" "$mode" "$B" "$fu" "$bl"
-        run "ac_${mode}_${name}_bl${bl}_B${B}" "${AE[@]}" --batch-size "$B" "${SP[@]}" $rflag --fixed-update "$fu" --block-length "$bl"
+        run "$D/fl_${mode}_${name}.out" "${FL[@]}" "$mode" "$B" "$fu" "$bl"
+        run "$D/ac_${mode}_${name}.out" "${AE[@]}" --batch-size "$B" "${SP[@]}" $rflag --fixed-update "$fu" --block-length "$bl"
       done
     done
   done

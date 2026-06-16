@@ -13,7 +13,8 @@ max_new_tokens 512, bf16, per-sequence batched selection. Metric definitions: `d
 - **dense baseline** = `--keep-ratio 1.0 --fixed-update 1` (no `--dynamic`/`--mlp-sparse`), exact-dense
   through the same harness.
 
-Raw per-cell outputs for the B=8 rows are tracked under `runs/b8_sweep/` (index: its `README.md`).
+Raw per-cell outputs are tracked under `runs/block_size_refresh/bl<BL>/B<B>/{ac,fl}_<mode>_<method>.out`
+(index + provenance: `runs/block_size_refresh/README.md`).
 
 Columns: `%dense` = realized fraction of denoise attn calls that ran dense; `attn/MLP FLOP↓` = realized
 1−ratio for that term; **combined FLOP↓** = total-model matmul reduction (headline); `mlp_keep` = avg
@@ -122,7 +123,7 @@ mid-block-refresh-*count* analog of `fu=8` at bl=32, not the refresh-*density* a
 ## Reproduce
 ```bash
 # whole sweep (any batches × any block sizes), one process per cell, free-GPU auto-pick,
-# outputs into the worktree under runs/<tag>/ — this is how the B=8 rows were produced:
+# outputs into runs/block_size_refresh/bl<BL>/B<B>/ — this is how the B=8 rows were produced:
 scripts/batch_sweep.sh "1,2,4,8" "8,32" 250
 
 # or a single cell by hand:
