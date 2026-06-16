@@ -13,6 +13,8 @@ max_new_tokens 512, bf16, per-sequence batched selection. Metric definitions: `d
 - **dense baseline** = `--keep-ratio 1.0 --fixed-update 1` (no `--dynamic`/`--mlp-sparse`), exact-dense
   through the same harness.
 
+Raw per-cell outputs for the B=8 rows are tracked under `runs/b8_sweep/` (index: its `README.md`).
+
 Columns: `%dense` = realized fraction of denoise attn calls that ran dense; `attn/MLP FLOP↓` = realized
 1−ratio for that term; **combined FLOP↓** = total-model matmul reduction (headline); `mlp_keep` = avg
 kept-neuron fraction on sparse steps; `Δ vs dense` = accuracy pts vs the dense baseline at that B.

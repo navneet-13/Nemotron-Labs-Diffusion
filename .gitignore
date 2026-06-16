@@ -19,4 +19,5 @@ __pycache__/
 # Eval outputs (these go to $OUT_DIR by default)
 eval_suit_results/
 *.log
-runs/
+# runs/ IS tracked — the per-cell .out files are the proper, reproducible result
+# evidence. (Verbose progress *.log under runs/ is still ignored via the *.log rule above.)
