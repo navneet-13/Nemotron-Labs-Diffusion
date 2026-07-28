@@ -73,16 +73,21 @@ Runner `scripts/tune_3b.sh`; raw `runs/tune_3b/`. FLOP via `TUNE_BASE`/`TUNE_TAU
 The n=250 grid's small +Δ's were sampling noise. Re-ran ALL 5 configs on the **full 1319-problem** test at the
 retuned HP (`scripts/full_gsm8k_3b.sh`; raw `runs/full_gsm8k_3b_base0.8_tau0.95/`). 1σ ≈ 0.93 pt at n=1319.
 
-| config | accuracy (n=1319) | Δ vs dense |
-|---|---|---|
-| **dense** | **86.96%** | — |
-| reactive · drift-only | 87.11% | +0.15 |
-| reactive · periodic | 86.88% | −0.08 |
-| deferred · drift-only | 86.96% | 0.00 |
-| deferred · periodic | 85.97% | −0.99 |
+| config | accuracy (n=1319) | Δ vs dense | combined FLOP↓ | %dense | mlp_keep |
+|---|---|---|---|---|---|
+| **dense** | **86.96%** | — | 0% | 100 | 1.000 |
+| reactive · periodic | 86.88% | −0.08 | 19.5% | 46.9 | 0.543 |
+| reactive · drift-only | 87.11% | +0.15 | 19.4% | 43.8 | 0.570 |
+| deferred · periodic | 85.97% | −0.99 | 22.0% | 45.4 | 0.499 |
+| **deferred · drift-only** | **86.96%** | **0.00** | **22.6%** | 43.1 | 0.505 |
 
-- **Every sparse config is within ~1σ of dense** — genuinely dense-neutral, at ~22% FLOP↓ (deferred·periodic
-  mlp_keep 0.499). The retune holds across ALL four configs, not just the tuned one.
+(FLOP measured on 32 problems via `TUNE_BASE=0.8 TUNE_TAU=0.95 erosion_mode_compare.py`; raw
+`runs/full_gsm8k_3b_base0.8_tau0.95/flop/`. deferred·periodic 22.0%/0.499 reproduces the tuning-grid cell.)
+
+- **Every sparse config is within ~1σ of dense** — genuinely dense-neutral, at **19–23% FLOP↓**. The retune
+  holds across ALL four configs, not just the tuned one. **Sweet spot: deferred·drift-only — 22.6% FLOP↓ at
+  Δ 0.00.** Deferred saves more than reactive (keeps fewer neurons, mlp_keep ~0.50 vs ~0.55–0.57); at B=1 the
+  `force.any()` erosion lever is idle so lazy refresh wins on both accuracy and FLOP.
 - **Dense is the ceiling, confirmed.** The n=250 "90% > dense 87.6%" collapsed at n=1319 (deferred·periodic
   90.00→85.97; dense 87.60→86.96) — noise on both sides. Sparsity approximates dense; it cannot exceed it.
 
