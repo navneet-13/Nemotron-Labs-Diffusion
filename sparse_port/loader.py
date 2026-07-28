@@ -4,10 +4,24 @@ import torch
 MODEL_ID = "nvidia/Nemotron-Labs-Diffusion-8B"
 
 
-def load_model(model_id: str = MODEL_ID, device: str = "cuda", dtype=torch.bfloat16):
+def load_model(model_id: str = MODEL_ID, device: str = "cuda", dtype=torch.bfloat16,
+               device_map=None):
+    """Load the full model. Single-device by default (`.to(device)`).
+
+    device_map (e.g. "auto") shards the model across the visible GPUs via accelerate
+    — required for models that exceed one GPU's VRAM (14B bf16 ~27GB > 23GB A5000).
+    When sharded we do NOT call `.to()`; accelerate's dispatch hooks handle placement,
+    and io_same_device returns outputs on the input (first) device, so the per-layer
+    sparse patch stays device-local and downstream generate() logic is unaffected.
+    """
     from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    model = AutoModel.from_pretrained(model_id, trust_remote_code=True, torch_dtype=dtype).to(device)
+    if device_map is not None:
+        model = AutoModel.from_pretrained(model_id, trust_remote_code=True,
+                                          torch_dtype=dtype, device_map=device_map)
+    else:
+        model = AutoModel.from_pretrained(model_id, trust_remote_code=True,
+                                          torch_dtype=dtype).to(device)
     model.eval()
     return model, tok
 

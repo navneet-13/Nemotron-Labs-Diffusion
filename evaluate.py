@@ -370,7 +370,13 @@ def load(args) -> tuple:
     print(f"Loading {args.model} ...", file=sys.stderr, flush=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    m = AutoModel.from_pretrained(args.model, trust_remote_code=True, torch_dtype=dtype).to(args.device)
+    if getattr(args, "device_map", None):
+        # shard across visible GPUs (for models > one GPU's VRAM, e.g. 14B).
+        # No .to(): accelerate places shards; io_same_device returns output on cuda:0.
+        m = AutoModel.from_pretrained(args.model, trust_remote_code=True,
+                                      torch_dtype=dtype, device_map=args.device_map)
+    else:
+        m = AutoModel.from_pretrained(args.model, trust_remote_code=True, torch_dtype=dtype).to(args.device)
 
     if args.lora or args.lora_path:
         from peft import PeftModel
@@ -397,6 +403,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="nvidia/Nemotron-Labs-Diffusion-8B",
                    help="HuggingFace model id (default: %(default)s)")
+    p.add_argument("--device-map", default=None,
+                   help="accelerate device_map (e.g. 'auto') to shard across GPUs; "
+                        "required for models > one GPU's VRAM (14B). Omit for single-device.")
     p.add_argument("--mode", default="dlm", choices=list(MODE_DEFAULTS.keys()),
                    help="Decoding path: ar | dlm | linear_spec")
     p.add_argument("--tasks", default="gsm8k",
