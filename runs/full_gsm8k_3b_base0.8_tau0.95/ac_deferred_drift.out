@@ -1,0 +1,39 @@
+/eic/data/n41/conda-envs/agentic-bench/lib/python3.11/site-packages/torch/cuda/__init__.py:63: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml  # type: ignore[import]
+Loading nvidia/Nemotron-Labs-Diffusion-3B ...
+`torch_dtype` is deprecated! Use `dtype` instead!
+Unrecognized keys in `rope_scaling` for 'rope_type'='yarn': {'llama_4_scaling_beta', 'rope_theta'}
+
+── gsm8k ── loading openai/gsm8k [test]
+  [   50/1319]  acc=86.00%  avg_tok= 169.2  avg_nfe=  66.8  TPF= 2.53  (147s)
+  [  100/1319]  acc=85.00%  avg_tok= 164.7  avg_nfe=  65.5  TPF= 2.51  (289s)
+  [  150/1319]  acc=88.67%  avg_tok= 167.3  avg_nfe=  66.5  TPF= 2.52  (439s)
+  [  200/1319]  acc=86.50%  avg_tok= 171.5  avg_nfe=  67.4  TPF= 2.55  (592s)
+  [  250/1319]  acc=88.40%  avg_tok= 169.7  avg_nfe=  66.4  TPF= 2.55  (731s)
+  [  300/1319]  acc=88.33%  avg_tok= 170.2  avg_nfe=  66.2  TPF= 2.57  (874s)
+  [  350/1319]  acc=88.00%  avg_tok= 169.6  avg_nfe=  66.0  TPF= 2.57  (1016s)
+  [  400/1319]  acc=88.00%  avg_tok= 168.4  avg_nfe=  66.2  TPF= 2.55  (1164s)
+  [  450/1319]  acc=88.00%  avg_tok= 170.4  avg_nfe=  67.3  TPF= 2.53  (1330s)
+  [  500/1319]  acc=88.20%  avg_tok= 167.8  avg_nfe=  66.1  TPF= 2.54  (1451s)
+  [  550/1319]  acc=88.36%  avg_tok= 168.1  avg_nfe=  66.1  TPF= 2.54  (1596s)
+  [  600/1319]  acc=88.33%  avg_tok= 168.5  avg_nfe=  66.1  TPF= 2.55  (1742s)
+  [  650/1319]  acc=88.46%  avg_tok= 167.6  avg_nfe=  65.4  TPF= 2.56  (1867s)
+  [  700/1319]  acc=88.86%  avg_tok= 167.8  avg_nfe=  65.6  TPF= 2.56  (2019s)
+  [  750/1319]  acc=88.93%  avg_tok= 167.5  avg_nfe=  65.3  TPF= 2.56  (2155s)
+  [  800/1319]  acc=88.38%  avg_tok= 167.7  avg_nfe=  65.4  TPF= 2.57  (2299s)
+  [  850/1319]  acc=88.00%  avg_tok= 168.6  avg_nfe=  65.4  TPF= 2.58  (2447s)
+  [  900/1319]  acc=88.56%  avg_tok= 167.9  avg_nfe=  65.0  TPF= 2.58  (2574s)
+  [  950/1319]  acc=88.42%  avg_tok= 167.9  avg_nfe=  65.1  TPF= 2.58  (2722s)
+  [ 1000/1319]  acc=88.20%  avg_tok= 168.6  avg_nfe=  65.6  TPF= 2.57  (2886s)
+  [ 1050/1319]  acc=87.62%  avg_tok= 169.8  avg_nfe=  66.0  TPF= 2.57  (3051s)
+  [ 1100/1319]  acc=87.09%  avg_tok= 169.9  avg_nfe=  66.1  TPF= 2.57  (3200s)
+  [ 1150/1319]  acc=87.04%  avg_tok= 170.1  avg_nfe=  66.3  TPF= 2.57  (3354s)
+  [ 1200/1319]  acc=86.92%  avg_tok= 170.7  avg_nfe=  66.4  TPF= 2.57  (3507s)
+  [ 1250/1319]  acc=86.64%  avg_tok= 170.6  avg_nfe=  66.6  TPF= 2.56  (3661s)
+  [ 1300/1319]  acc=86.85%  avg_tok= 170.0  avg_nfe=  66.1  TPF= 2.57  (3783s)
+  ✓ gsm8k        acc=86.96%  avg_tok= 169.7  avg_nfe=  65.9  TPF= 2.57  (1319 problems)
+
+── summary ──
+  mode=dlm  lora=off  model=nvidia/Nemotron-Labs-Diffusion-3B
+  task              acc%  avg_tok  avg_nfe    TPF
+  gsm8k            86.96    169.7     65.9   2.57

@@ -23,8 +23,13 @@ from sparse_port.config import SparseConfig
 
 def build_cfg(reactive, fixed_update=8):
     """The erosion config; reactive_drift, batch, and fixed_update vary.
-    fixed_update=0 == Sparse-dLLM-faithful dynamic_ratio (block-start FILTER + drift only)."""
-    return SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=0.9, base_ratio=0.5,
+    fixed_update=0 == Sparse-dLLM-faithful dynamic_ratio (block-start FILTER + drift only).
+    base_ratio/tau default to 0.5/0.9 but can be overridden via env (TUNE_BASE/TUNE_TAU)
+    so a hyperparameter sweep can price the accuracy/FLOP tradeoff without editing this file."""
+    import os
+    base_ratio = float(os.environ.get("TUNE_BASE", "0.5"))
+    tau = float(os.environ.get("TUNE_TAU", "0.9"))
+    return SparseConfig(enabled=True, keep_ratio=-1.0, dynamic=True, tau=tau, base_ratio=base_ratio,
                         fixed_update=fixed_update, per_head=True, pool_kernel_size=3, batched=True,
                         mlp_sparse=True, reactive_drift=reactive)
 

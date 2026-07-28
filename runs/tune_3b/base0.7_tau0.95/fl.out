@@ -1,0 +1,5 @@
+/eic/data/n41/conda-envs/agentic-bench/lib/python3.11/site-packages/torch/cuda/__init__.py:63: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml  # type: ignore[import]
+`torch_dtype` is deprecated! Use `dtype` instead!
+Unrecognized keys in `rope_scaling` for 'rope_type'='yarn': {'rope_theta', 'llama_4_scaling_beta'}
+[periodic+drift(fu8)|deferred] B=1: pct_sparse=54.5 %dense=45.5 attn_ratio=0.865 mlp_ratio=0.705 attn_red=13.5% mlp_red=29.5% combined=23.8% mlp_keep=0.458 force_dense_share=4.1%/1839 bl=32

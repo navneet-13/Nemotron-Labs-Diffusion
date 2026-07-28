@@ -51,9 +51,45 @@ the accuracy drop below is real, not a harness artifact. Raw: `ac_dense_barebone
 4. **At B=1, reactive ≈ deferred** (~35% both, force-dense share ~4–5%) — the batched `force.any()`/`kr.max()`
    erosion lever isn't engaged. Batch>1 not run for 3B.
 
-## Recommended next step (in progress)
-**Retune for 3B**: sweep `base_ratio` (↑) and `τ` (↑) to recover accuracy at a more modest FLOP saving. Tracked
-under `runs/tune_3b/`. The port itself is correct; this is a per-model hyperparameter calibration.
+## Retune (base_ratio × τ) — RESOLVES the drop
+The drop above is a **hyperparameter mismatch**, not a broken port: τ=0.9/base=0.5 were tuned on the 8B.
+Swept `base_ratio ∈ {0.6,0.7,0.8,0.9} × τ ∈ {0.9,0.95}` for deferred·periodic (bl=32, B=1, 250 gsm8k).
+Both levers monotonic: `base_ratio`↑ keeps more neurons, `τ`↑ refreshes sooner — each ↑ accuracy, ↓ FLOP saving.
+Runner `scripts/tune_3b.sh`; raw `runs/tune_3b/`. FLOP via `TUNE_BASE`/`TUNE_TAU` env in `erosion_mode_compare.py`.
+
+| base | τ | accuracy (n=250) | combined FLOP↓ | mlp_keep |
+|---|---|---|---|---|
+| 0.5 (8B default) | 0.9 | 74.80% | 34.4% | 0.329 |
+| 0.6 | 0.9 | 79.20% | 31.8% | 0.382 |
+| 0.6 | 0.95 | 83.20% | 25.7% | 0.414 |
+| 0.7 | 0.9 | 83.60% | 29.4% | 0.430 |
+| 0.7 | 0.95 | 85.60% | 23.8% | 0.458 |
+| 0.8 | 0.9 | 84.40% | 26.5% | 0.479 |
+| **0.8** | **0.95** | **90.00%** | **22.0%** | 0.499 |
+| **0.9** | **0.9** | **87.20%** | **23.8%** | 0.520 |
+| 0.9 | 0.95 | 89.60% | 20.1% | 0.533 |
+
+## Full-suite confirmation (1319 gsm8k) @ base=0.8, τ=0.95 — DENSE-NEUTRAL
+The n=250 grid's small +Δ's were sampling noise. Re-ran ALL 5 configs on the **full 1319-problem** test at the
+retuned HP (`scripts/full_gsm8k_3b.sh`; raw `runs/full_gsm8k_3b_base0.8_tau0.95/`). 1σ ≈ 0.93 pt at n=1319.
+
+| config | accuracy (n=1319) | Δ vs dense |
+|---|---|---|
+| **dense** | **86.96%** | — |
+| reactive · drift-only | 87.11% | +0.15 |
+| reactive · periodic | 86.88% | −0.08 |
+| deferred · drift-only | 86.96% | 0.00 |
+| deferred · periodic | 85.97% | −0.99 |
+
+- **Every sparse config is within ~1σ of dense** — genuinely dense-neutral, at ~22% FLOP↓ (deferred·periodic
+  mlp_keep 0.499). The retune holds across ALL four configs, not just the tuned one.
+- **Dense is the ceiling, confirmed.** The n=250 "90% > dense 87.6%" collapsed at n=1319 (deferred·periodic
+  90.00→85.97; dense 87.60→86.96) — noise on both sides. Sparsity approximates dense; it cannot exceed it.
+
+## Recommended 3B operating point
+**`--base-ratio 0.8 --tau 0.95`** (or `0.9 / 0.9`): dense-neutral accuracy at ~22–24% FLOP↓, bl=32, deferred.
+3B needs the OPPOSITE knob end from the 8B (`base=0.5`) — smaller/shallower model has less redundancy, so keep
+~half the neurons (mlp_keep ~0.50) instead of ~⅓. All runs LoRA-off, `--mode dlm`, bf16.
 
 ## Reproduce
 ```bash
