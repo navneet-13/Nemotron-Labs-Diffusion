@@ -1,7 +1,7 @@
 """Measure ONE (drift-mode, batch) erosion cell: realized FLOP ratios, %sparse,
 combined reduction, MLP keep, force-dense divergence.
 
-Usage:  PYTHONPATH=<repo-root> python scripts/erosion_mode_compare.py <reactive|deferred> <B> [fixed_update]
+Usage:  PYTHONPATH=<repo-root> python scripts/erosion_mode_compare.py <reactive|deferred> <B> [fixed_update] [block_length] [model_id]
 
 fixed_update selects the refresh method (default 8):
   - 8  -> "periodic+drift": FILTER every 8 steps PLUS drift-triggered (our existing method)
@@ -29,13 +29,15 @@ def build_cfg(reactive, fixed_update=8):
                         mlp_sparse=True, reactive_drift=reactive)
 
 
-def main(mode, B, fixed_update=8, block_length=8, nprob=32):
+def main(mode, B, fixed_update=8, block_length=8, model_id=None, nprob=32):
     cfg = build_cfg(mode == "reactive", fixed_update)
     # cadence only fires when 0 < fixed_update < block_length; otherwise it's drift-only
     # (fu=0 sentinel, OR fu>=block_length where i%fu==0 only at the block-start i=0).
     no_cadence = (fixed_update == 0 or fixed_update >= block_length)
     method = f"drift-only(fu{fixed_update})" if no_cadence else f"periodic+drift(fu{fixed_update})"
-    model, tok = load_model(device="cuda", dtype=torch.bfloat16)
+    # model_id=None -> loader default (8B); pass e.g. nvidia/Nemotron-Labs-Diffusion-3B to override.
+    load_kw = {"model_id": model_id} if model_id else {}
+    model, tok = load_model(device="cuda", dtype=torch.bfloat16, **load_kw)
     set_accum = fa.install_instrumentation()
     questions = fa.load_gsm8k(nprob)
     args = types.SimpleNamespace(block_length=block_length, max_new_tokens=512, threshold=0.9, batch_size=B)
@@ -53,4 +55,5 @@ def main(mode, B, fixed_update=8, block_length=8, nprob=32):
 if __name__ == "__main__":
     fu = int(sys.argv[3]) if len(sys.argv) > 3 else 8
     bl = int(sys.argv[4]) if len(sys.argv) > 4 else 8
-    main(sys.argv[1], int(sys.argv[2]), fu, bl)
+    model_id = sys.argv[5] if len(sys.argv) > 5 else None
+    main(sys.argv[1], int(sys.argv[2]), fu, bl, model_id=model_id)
