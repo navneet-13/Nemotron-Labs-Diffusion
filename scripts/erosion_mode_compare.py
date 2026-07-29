@@ -42,6 +42,11 @@ def main(mode, B, fixed_update=8, block_length=8, model_id=None, nprob=32):
     method = f"drift-only(fu{fixed_update})" if no_cadence else f"periodic+drift(fu{fixed_update})"
     # model_id=None -> loader default (8B); pass e.g. nvidia/Nemotron-Labs-Diffusion-3B to override.
     load_kw = {"model_id": model_id} if model_id else {}
+    # TUNE_DEVICE_MAP (e.g. "auto") shards across visible GPUs for models > one GPU (14B).
+    import os
+    dm = os.environ.get("TUNE_DEVICE_MAP")
+    if dm:
+        load_kw["device_map"] = dm
     model, tok = load_model(device="cuda", dtype=torch.bfloat16, **load_kw)
     set_accum = fa.install_instrumentation()
     questions = fa.load_gsm8k(nprob)

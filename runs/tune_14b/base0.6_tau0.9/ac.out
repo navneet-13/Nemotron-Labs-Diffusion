@@ -1,0 +1,18 @@
+/eic/data/n41/conda-envs/agentic-bench/lib/python3.11/site-packages/torch/cuda/__init__.py:63: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml  # type: ignore[import]
+Loading nvidia/Nemotron-Labs-Diffusion-14B ...
+`torch_dtype` is deprecated! Use `dtype` instead!
+Unrecognized keys in `rope_scaling` for 'rope_type'='yarn': {'rope_theta', 'llama_4_scaling_beta'}
+
+── gsm8k ── loading openai/gsm8k [test]
+  [   50/250]  acc=84.00%  avg_tok= 224.5  avg_nfe= 127.1  TPF= 1.77  (641s)
+  [  100/250]  acc=85.00%  avg_tok= 212.2  avg_nfe= 122.8  TPF= 1.73  (1236s)
+  [  150/250]  acc=88.67%  avg_tok= 209.3  avg_nfe= 120.7  TPF= 1.74  (1824s)
+  [  200/250]  acc=85.50%  avg_tok= 215.8  avg_nfe= 121.9  TPF= 1.77  (2454s)
+  [  250/250]  acc=86.40%  avg_tok= 213.7  avg_nfe= 121.5  TPF= 1.76  (3058s)
+  ✓ gsm8k        acc=86.40%  avg_tok= 213.7  avg_nfe= 121.5  TPF= 1.76  (250 problems)
+
+── summary ──
+  mode=dlm  lora=off  model=nvidia/Nemotron-Labs-Diffusion-14B
+  task              acc%  avg_tok  avg_nfe    TPF
+  gsm8k            86.40    213.7    121.5   1.76
